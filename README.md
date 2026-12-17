@@ -1,12 +1,32 @@
-# Hệ Thống Phân Tích và Nhận Diện Hành Vi Video Đa Luồng
+# Phân tích, nhận dạng hành vi thông qua live camera và video được trích xuất từ một số nền tảng nhất định
 
-Đồ án học phần **Hệ điều hành** áp dụng mô hình Producer–Consumer, hàng đợi giới hạn (`Bounded-Buffer`), khóa `Mutex` và `Condition Variable` để xây dựng hệ thống giám sát hành vi thời gian thực. Hệ thống kết hợp trích xuất khung xương 17 điểm cục bộ bằng `YOLOv8-Pose` với phân tích ngữ nghĩa qua Gemini API trên giao diện Web FastAPI.
+**Nhóm 5** — Hệ thống phân tích hành vi đa luồng trên nền FastAPI, kết hợp `YOLOv8-Pose` (17 khớp xương cục bộ) với mô hình thị giác Gemini API thông qua hàng đợi giới hạn `ThreadSafeBoundedBuffer` (`threading.Lock` + `threading.Condition`).
 
-## Hướng dẫn cài đặt và chạy nhanh
+## Kiến trúc thực thi
 
-Yêu cầu hệ thống: Python `3.10+` trên Windows 10/11, Linux hoặc macOS (hỗ trợ cả GPU NVIDIA CUDA lẫn CPU/Card đồ họa tích hợp).
+### 1. Live Camera Pipeline (4 luồng song song)
+- **CamProducer (`_capture_worker`)**: Thu khung hình từ webcam (`DirectShow`/`V4L2`) hoặc luồng trình duyệt, thực hiện tiền xử lý tùy chọn (lật gương, chống chói, khử nhiễu) và đẩy vào `ThreadSafeBoundedBuffer` theo chính sách `put_drop_oldest` để giới hạn trần RAM và độ trễ.
+- **CamEdgeAI (`_ai_worker`)**: Lấy khung hình từ bộ đệm, chạy `YOLOv8-Pose` cho tối đa 2 đối tượng chính, tính vận tốc khớp tay/chân, độ sụt giảm chiều cao cơ thể và ma trận tương tác đối kháng; đồng thời lấy mẫu các khung hình có biến động động học cao nhất trong cửa sổ 6 giây.
+- **CamCompositor (`_render_worker`)**: Vẽ khung bao, khung xương 17 điểm và truyền luồng MJPEG 30 FPS sang giao diện Web.
+- **CamGeminiAI (`_gemini_worker`)**: Mỗi chu kỳ 6 giây ghép ảnh 4 pha chuyển động kèm chỉ số cảm biến động học, gửi qua bộ điều phối 3 tầng (`gemini-3.5-flash-lite` ➔ `gemini-3.1-flash-lite` ➔ bộ suy luận nội bộ) và tự khôi phục về tầng chính sau 60 giây cooldown.
 
-### Bước 1: Tải mã nguồn và tạo môi trường ảo
+### 2. Offline & URL Video Pipeline (3 giai đoạn chạy gối đầu)
+- Hỗ trợ tải tệp cục bộ hoặc trích xuất luồng từ một số nền tảng trực tuyến qua `yt-dlp`, kết hợp chọn đoạn thời gian cần xử lý trên timeline.
+- Quá trình giải mã, suy luận và mã hóa được tách qua 2 bộ đệm `ThreadSafeBoundedBuffer`:
+  1. `VideoPipeReader` ➔ `raw_buffer`: Đọc khung hình và cân bằng sáng thích ứng (`CLAHE`).
+  2. `VideoPipeInference` ➔ `writer_buffer`: Chạy suy luận tư thế, tính luồng quang học (`Farneback`) và gửi phân tích bất đồng bộ ngay khi khép sổ từng phân đoạn. Trên phần cứng không có GPU rời, pipeline tự chuyển từ `FP16` CUDA sang `FP32` CPU kèm nội suy quỹ đạo khớp xương.
+  3. `VideoPipeWriter`: Mã hóa xuất tệp MP4 chuẩn H.264 (`h264_nvenc`, `h264_qsv`, `h264_amf` hoặc `libx264`).
+- Giao diện phát đồng bộ video gốc và video gắn nhãn, kèm bảng phân đoạn hành vi theo thời gian và biểu đồ mức độ nguy hiểm.
+
+### 3. Đối chiếu tài nguyên song song (OS Lab)
+- Chạy song song **Luồng chuẩn** (`N = 16 frames`, `0 ms`, `Drop-Oldest`) và **Luồng tùy chỉnh** trên cùng một đầu vào.
+- Cho phép điều chỉnh dung lượng bộ đệm `N` (`1–128 frames`), độ trễ giới hạn CPU (`0–500 ms`) và chính sách tràn đệm (`Drop-Oldest` hoặc `FIFO Blocking`) để đo lường trực tiếp sự biến thiên về FPS, tỷ lệ bỏ khung, độ trễ hàng đợi và mức độ đầy đủ của kết quả phân tích hành vi.
+
+## Cài đặt và khởi chạy
+
+Yêu cầu: Python `3.10+` trên Windows 10/11, Linux hoặc macOS.
+
+### 1. Tải mã nguồn và tạo môi trường ảo
 ```bash
 git clone https://github.com/KhoaK50/os-multithreaded-video-analytics.git
 cd os-multithreaded-video-analytics
@@ -15,78 +35,69 @@ python -m venv .venv
 
 # Windows PowerShell
 .\.venv\Scripts\Activate.ps1
-# Hoặc Linux / macOS:
-# source .venv/bin/activate
+# Linux / macOS: source .venv/bin/activate
 ```
 
-### Bước 2: Cài đặt thư viện
-Cài PyTorch theo phần cứng của máy:
+### 2. Cài đặt thư viện
 ```bash
-# Máy có GPU NVIDIA (hỗ trợ CUDA)
+# PyTorch cho GPU NVIDIA (CUDA)
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 
-# Máy chỉ dùng CPU hoặc card đồ họa tích hợp (Intel/AMD iGPU)
+# Hoặc PyTorch cho CPU / iGPU tích hợp
 pip install torch torchvision
-```
 
-Sau đó cài các thư viện còn lại:
-```bash
+# Các thư viện phụ thuộc còn lại
 pip install -r requirements.txt
 ```
 
-### Bước 3: Cấu hình biến môi trường (`.env`)
-Sao chép file mẫu `.env.example` thành `.env` tại thư mục gốc:
+### 3. Cấu hình `.env`
+Sao chép `.env.example` thành `.env`:
 ```bash
 copy .env.example .env
 ```
-Mở file `.env` và điền API key Gemini (nếu bỏ trống, hệ thống tự động chạy bằng bộ suy luận nội bộ trên máy):
+Điền khóa API Gemini (nếu bỏ trống, hệ thống tự chuyển sang chế độ suy luận nội bộ ngoại tuyến):
 ```env
 GEMINI_API_KEY=YOUR_GEMINI_API_KEY_HERE
 ```
 
-### Bước 4: Khởi chạy hệ thống
-Chạy tệp khởi động chính tại thư mục gốc:
+### 4. Khởi chạy chương trình
+Tệp khởi chạy chính tại thư mục gốc là `main.py`:
 ```bash
 python main.py
 ```
-Hệ thống sẽ tự khởi tạo Web Server tại `http://127.0.0.1:8000` và mở trình duyệt mặc định. Trên Windows, sau khi cài đặt xong thư viện, có thể mở nhanh bằng cách nhấp đúp tệp `run_web.bat`.
+Máy chủ Web tự khởi động tại `http://127.0.0.1:8000` và mở trình duyệt mặc định (trên Windows có thể chạy nhanh qua `run_web.bat`).
 
-Các tùy chọn dòng lệnh khác:
-- `python main.py --port 8080`: Chạy trên cổng khác nếu cổng `8000` đang bận.
-- `python main.py --source 1`: Chọn camera ngoài nếu máy có nhiều webcam.
-- `python main.py --no-browser`: Chỉ bật server, không tự mở trình duyệt.
-
-## Các chức năng chính trên giao diện Web
-
-- **Camera trực tiếp**: Thu nhận 30 FPS trên nhiều luồng tách biệt (`CamProducer`, `CamEdgeAI`, `CamCompositor`, `CamGeminiAI`), nhận diện cử chỉ cá nhân/2 người, đòn chân và té ngã, ghi nhật ký hành vi theo chu kỳ 6 giây kèm ghim khung hình khi cuộn trang.
-- **So sánh song song tài nguyên Hệ điều hành**: Chạy đối chiếu giữa **Luồng chuẩn** (`N = 16 frames`, `0 ms`, `Drop-Oldest`) và **Luồng tùy chỉnh** cho phép chỉnh dung lượng Buffer, giới hạn CPU và chính sách `Drop-Oldest` / `FIFO` để quan sát trực tiếp hiện tượng drop frame, trễ hàng đợi và sai lệch kết quả phân tích.
-- **Phân tích video tải lên**: Hỗ trợ file cục bộ và URL video, cắt đoạn theo timeline, xử lý gối đầu 3 giai đoạn (`VideoPipeReader` ➔ `VideoPipeInference` ➔ `VideoPipeWriter`), xem bảng phân đoạn hành vi và biểu đồ mức độ nguy hiểm theo thời gian.
+Tham số dòng lệnh tùy chọn:
+- `python main.py --port 8080`: Chỉ định cổng khác nếu cổng `8000` đang bận.
+- `python main.py --source 1`: Chọn thiết bị camera ngoài.
+- `python main.py --no-browser`: Khởi chạy máy chủ nền, không mở trình duyệt.
 
 ## Cấu trúc mã nguồn
 
 ```text
 os-multithreaded-video-analytics/
-├── main.py                        # Tệp khởi chạy chính của hệ thống (python main.py)
-├── requirements.txt               # Danh sách thư viện Python cần thiết
-├── .env.example                   # Tệp mẫu cấu hình API key và mô hình Gemini
-├── run_web.bat                    # Kịch bản mở nhanh Web trên Windows
-├── run_camera.bat                 # Kịch bản mở nhanh chế độ Camera trên Windows
-├── run_on_colab.ipynb             # Notebook chạy thử trên Google Colab (GPU T4)
+├── main.py                        # Điểm khởi chạy chính (python main.py)
+├── requirements.txt               # Thư viện phụ thuộc
+├── .env.example                   # Mẫu biến môi trường và API key
+├── run_web.bat                    # Script khởi chạy Web trên Windows
+├── run_camera.bat                 # Script khởi chạy Camera trên Windows
+├── run_on_colab.ipynb             # Notebook triển khai trên Google Colab
 ├── core/
-│   ├── web_server.py              # FastAPI server, cụm 4 luồng Live Camera & API telemetry
-│   ├── capture.py                 # Hàng đợi ThreadSafeBoundedBuffer (Mutex + Condition Variable)
-│   ├── os_lab_engine.py           # Bộ đo đạc và mô phỏng điều phối tài nguyên OS Lab
-│   ├── video_annotator.py         # Pipeline 3 giai đoạn xử lý video & trích xuất động học
-│   ├── optical_motion_engine.py   # Tính toán Optical Flow và Motion History Image
-│   ├── model_orchestrator.py      # Điều phối AI 3 tầng (Gemini Chính -> Dự phòng -> Nội bộ)
-│   ├── token_guard.py             # Phân tích từng phân đoạn video & kiểm soát token
+│   ├── web_server.py              # FastAPI server, cụm 4 luồng Live Camera, API telemetry
+│   ├── capture.py                 # ThreadSafeBoundedBuffer (Mutex + Condition Variable)
+│   ├── os_lab_engine.py           # Đo đạc và mô phỏng điều phối tài nguyên OS Lab
+│   ├── video_annotator.py         # Pipeline 3 giai đoạn, động học đa khớp & xuất H.264
+│   ├── optical_motion_engine.py   # Optical Flow (Farneback) và Motion History Image
+│   ├── model_orchestrator.py      # Điều phối suy luận 3 tầng và cơ chế failover
+│   ├── token_guard.py             # Phân tích cuốn chiếu từng phân đoạn & kiểm soát token
 │   ├── gemini_analyzer.py         # Giao tiếp Google GenAI SDK
-│   ├── enhancer.py                # Tiền xử lý khung hình (lật gương, chống chói, khử nhiễu)
-│   ├── cyber_hud.py               # Vẽ khung giới hạn và khung xương 17 điểm lên video
-│   └── config.py                  # Cấu hình chung và tự động nhận diện CUDA/CPU
+│   ├── enhancer.py                # Tiền xử lý ảnh (lật gương, chống chói, khử nhiễu)
+│   ├── cyber_hud.py               # Vẽ bounding box và skeleton 17 điểm
+│   ├── metrics.py                 # Thu thập CPU, RAM, VRAM hệ thống
+│   └── config.py                  # Cấu hình chung và tự nhận diện phần cứng
 └── ui/
-    ├── templates/index.html       # Giao diện điều hành Web (Sáng / Tối)
+    ├── templates/index.html       # Giao diện Web (Dark/Light mode)
     └── static/
-        ├── app.js                 # Logic điều khiển realtime, timeline và biểu đồ
+        ├── app.js                 # Điều khiển realtime, timeline và biểu đồ
         └── style.css              # Định dạng giao diện
 ```
