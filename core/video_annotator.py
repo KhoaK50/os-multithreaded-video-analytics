@@ -1756,6 +1756,10 @@ class TemporalActionStabilizer:
         self.cooldown_frames = cooldown_frames
         self.track_states = {}  # c_id -> dict
 
+    def reset(self):
+        """Xóa toàn bộ lịch sử chuỗi đòn đánh & giảm chấn khi chuyển góc máy (Hard Camera Cut)."""
+        self.track_states.clear()
+
     def update(
         self,
         c_id: int,
@@ -1768,6 +1772,7 @@ class TemporalActionStabilizer:
         frame_step: int = 1
     ) -> Dict[str, Any]:
         if c_id not in self.track_states:
+            init_safe_sc = min(2.2, threat_score) if not raw_danger else min(3.5, threat_score)
             self.track_states[c_id] = {
                 "action_history": [],
                 "strike_streak": 0,
@@ -1775,7 +1780,7 @@ class TemporalActionStabilizer:
                 "stable_role": "observer",
                 "stable_danger": False,
                 "stable_action": raw_action,
-                "smoothed_threat": threat_score
+                "smoothed_threat": init_safe_sc
             }
         st = self.track_states[c_id]
 
@@ -1784,19 +1789,12 @@ class TemporalActionStabilizer:
         if len(st["action_history"]) > self.window_size:
             st["action_history"].pop(0)
 
-        # 2. Xử lý máy trạng thái Hysteresis cho Đòn Đánh (nhạy bén với đòn vung nhanh và lách né cự ly gần)
-        is_raw_strike = (raw_danger and raw_role == "attacker") or (raw_role == "attacker" and kinetic >= 1.6) or (kinetic >= 2.2 and interaction >= 2.5)
+        # 2. Xử lý máy trạng thái Hysteresis cho Đòn Đánh:
+        # Bắt buộc duy trì xung lực nhất quán >= trigger_thresh (3 frames), tuyệt đối không kích hoạt bởi 1 frame nhiễu cắt cảnh
+        is_raw_strike = (raw_danger and raw_role == "attacker") or (raw_role == "attacker" and kinetic >= 1.65) or (kinetic >= 2.25 and interaction >= 2.6)
         if is_raw_strike:
             st["strike_streak"] += max(1, int(frame_step))
-            req_thresh = (
-                1 if (
-                    raw_role == "attacker" and raw_danger and (
-                        (kinetic >= 2.15 and threat_score >= 8.0) or
-                        (kinetic >= 1.75 and interaction >= 3.5)
-                    )
-                ) else self.trigger_thresh
-            )
-            if st["strike_streak"] >= req_thresh:
+            if st["strike_streak"] >= self.trigger_thresh:
                 st["stable_role"] = "attacker"
                 st["stable_danger"] = True
                 st["cooldown_left"] = self.cooldown_frames
@@ -1811,7 +1809,7 @@ class TemporalActionStabilizer:
                 if raw_role == "defender":
                     st["stable_role"] = "defender"
                     st["stable_danger"] = False
-                elif raw_role == "victim":
+                elif raw_role == "victim" and raw_danger:
                     st["stable_role"] = "victim"
                     st["stable_danger"] = True
                 else:
@@ -1834,13 +1832,20 @@ class TemporalActionStabilizer:
                 else:
                     st["stable_action"] = "Phòng vệ / Chắn đỡ né đòn" if st["stable_role"] == "defender" else "Té ngã / Nằm bất động"
             else:
-                st["stable_action"] = max(set(actions), key=actions.count)
+                safe_actions = [a for a in actions if not any(k in a for k in ["Vung tay", "Tấn công", "Xung đột", "Té ngã"])]
+                pool = safe_actions if safe_actions else actions
+                st["stable_action"] = max(set(pool), key=pool.count)
 
-        # 4. Làm mịn điểm số nguy cơ theo EMA (Bảo toàn đỉnh nhọn nguy cơ cao)
-        if threat_score >= 6.5:
-            st["smoothed_threat"] = max(threat_score, 0.30 * st["smoothed_threat"] + 0.70 * threat_score)
+        # 4. Làm mịn điểm số nguy cơ theo trạng thái đã xác nhận (ngăn 1 frame nhiễu chưa đủ streak đẩy vọt điểm frame_threat_score)
+        if st["stable_danger"]:
+            eff_sc = max(7.8, threat_score)
+            st["smoothed_threat"] = max(eff_sc, 0.30 * st["smoothed_threat"] + 0.70 * eff_sc)
+        elif st["stable_role"] == "defender":
+            eff_sc = min(5.8, max(3.8, threat_score))
+            st["smoothed_threat"] = min(5.8, 0.55 * st["smoothed_threat"] + 0.45 * eff_sc)
         else:
-            st["smoothed_threat"] = 0.60 * st["smoothed_threat"] + 0.40 * threat_score
+            eff_sc = min(2.0, threat_score)
+            st["smoothed_threat"] = min(2.2, 0.65 * st["smoothed_threat"] + 0.35 * eff_sc)
 
         # 5. Xác định màu sắc ổn định không nhấp nháy
         if st["stable_role"] == "attacker" or (st["stable_role"] == "victim" and st["stable_danger"]):
@@ -2265,8 +2270,15 @@ class VideoAnnotatorEngine:
                 "persons_history": {},
                 "peak_threat": 0.0,
                 "peak_frame": None,
+                "clean_peak_frame": None,
+                "z_preview_frame": None,
                 "has_danger": False,
+                "danger_streak": 0,
+                "max_danger_streak": 0,
+                "has_fall_in_seg": False,
+                "max_concurrent_in_seg": 0,
                 "phase_frames": {},
+                "clean_phase_frames": {},
                 "burst_frames": [],
                 "impact_keyframes": [],
                 "peak_optical_threat": 0.0,
@@ -2276,12 +2288,17 @@ class VideoAnnotatorEngine:
 
         heatmap_samples = {}
 
-        # === 3-STAGE MULTITHREADED PIPELINE (OS OVERLAPPED I/O & GPU INFERENCE) ===
+        # === 3-STAGE MULTITHREADED PIPELINE + INCREMENTAL SEGMENT CLOUD DISPATCHER ===
         raw_buffer = ThreadSafeBoundedBuffer(capacity=16)
         writer_buffer = ThreadSafeBoundedBuffer(capacity=16)
         stop_pipeline = threading.Event()
         pipeline_errors = []
         _SENTINEL = object()
+        _SEG_SENTINEL = object()
+        seg_dispatch_queue: "queue.Queue[Any]" = queue.Queue()
+        seg_results_lock = threading.Lock()
+        incremental_seg_results: Dict[int, Dict[str, Any]] = {}
+        partial_segments_live: List[Dict[str, Any]] = []
         stage1_io_sec = 0.0
         stage2_compute_sec = 0.0
         stage3_encode_sec = 0.0
@@ -2351,6 +2368,139 @@ class VideoAnnotatorEngine:
         peak_mhi_persistence = 0.0
         peak_convergence = 0.0
         peak_dE_dt = 0.0
+        def _build_preliminary_seg_meta(idx_s: int, s_d: Dict[str, Any], is_quad_img: bool) -> Dict[str, Any]:
+            s_id_str = f"SEG-{idx_s + 1:02d}"
+            t_rng_str = f"{format_time(s_d['start_sec'] - start_time)} ➔ {format_time(s_d['end_sec'] - start_time)}"
+            p_hist_d = s_d.get("persons_history") or {}
+            all_k_vals = [float(k) for p_v in p_hist_d.values() for k in p_v.get("kinetic_spikes", [])]
+            all_c_vals = [float(c) for p_v in p_hist_d.values() for c in p_v.get("interaction_scores", [])]
+            top_k = max(all_k_vals, default=0.0)
+            top_c = max(all_c_vals, default=0.0)
+            has_scuf = bool(s_d.get("optical_scuffle_detected")) or (top_k >= 1.95 and top_c >= 2.0 and bool(s_d.get("has_danger")))
+            has_fall_sig = bool(s_d.get("has_fall_in_seg"))
+            loc_sc = max(float(s_d.get("peak_threat", 0.0)), float(s_d.get("peak_optical_threat", 0.0)))
+            if has_scuf or has_fall_sig or loc_sc >= 7.8:
+                loc_sev = "danger"
+            elif loc_sc >= 4.2 or top_c >= 1.65 or bool(s_d.get("has_danger")):
+                loc_sev = "warning"
+            else:
+                loc_sev = "safe"
+            p_cnt = max(1, int(s_d.get("max_concurrent_in_seg") or min(4, len(p_hist_d)) or 1))
+            speed_h = (
+                "Chuyển động vung tay chân rất nhanh và gấp gáp"
+                if top_k >= 1.85 else (
+                    "Chuyển động tương đối nhanh" if top_k >= 1.05 else "Nhịp cử động điều độ, bình thường"
+                )
+            )
+            dist_h = (
+                "Áp sát cự ly rất gần"
+                if top_c >= 2.0 else (
+                    "Đứng khá gần nhau" if top_c >= 1.15 else "Giữ khoảng cách thông thường"
+                )
+            )
+            return {
+                "segment_id": s_id_str,
+                "segment_index": idx_s + 1,
+                "total_segments": num_segments,
+                "time_range": t_rng_str,
+                "person_count": p_cnt,
+                "local_score": round(loc_sc, 1),
+                "local_severity": loc_sev,
+                "speed_hint": speed_h,
+                "distance_hint": dist_h,
+                "has_fall_signal": has_fall_sig,
+                "has_optical_scuffle": has_scuf,
+                "is_quad": is_quad_img
+            }
+
+        def segment_cloud_worker():
+            """
+            Luồng gửi phân tích Cloud chạy ngầm song song theo từng phân đoạn (Background Per-Segment Dispatcher):
+            Phân đoạn nào xử lý xong khung hình là ghép ảnh 2x2 Quad từ khung hình gốc sạch 100% (chưa vẽ HUD/BBox)
+            và gửi phân tích độc lập ngay dưới nền để giải phóng RAM tức thì và không phải chờ dồn cục ở 95%.
+            """
+            while not stop_pipeline.is_set():
+                try:
+                    q_item = seg_dispatch_queue.get(block=True, timeout=0.2)
+                except queue.Empty:
+                    continue
+                if q_item is _SEG_SENTINEL:
+                    break
+                seg_i = int(q_item)
+                if seg_i < 0 or seg_i >= len(segments_data):
+                    continue
+                s_d = segments_data[seg_i]
+                annot_pf_map = dict(s_d.get("phase_frames") or {})
+                if s_d.get("z_preview_frame") is None:
+                    p1_cand = annot_pf_map.get("phase_1")
+                    s_d["z_preview_frame"] = p1_cand if p1_cand is not None else annot_pf_map.get("phase_4")
+
+                # Sử dụng khung hình gốc sạch 100% (chưa vẽ khung đỏ / nhãn chữ của YOLO) để gửi Gemini Vision
+                clean_pf_map = dict(s_d.get("clean_phase_frames") or annot_pf_map)
+
+                s_rel_start = float(s_d["start_sec"] - start_time)
+                s_dur_len = max(0.2, float(s_d["end_sec"] - s_d["start_sec"]))
+                timed_frames: List[Tuple[float, np.ndarray]] = []
+                for p_k, p_ratio in [("phase_1", 0.10), ("phase_2", 0.38), ("phase_3", 0.66), ("phase_4", 0.88)]:
+                    p_img = clean_pf_map.get(p_k)
+                    if isinstance(p_img, np.ndarray) and p_img.size > 0:
+                        timed_frames.append((s_rel_start + p_ratio * s_dur_len, p_img))
+
+                pk_frm = s_d.get("clean_peak_frame")
+                if pk_frm is None:
+                    pk_frm = s_d.get("peak_frame")
+                pk_ts_val = float(s_d.get("peak_ts", s_rel_start + 0.5 * s_dur_len))
+                if isinstance(pk_frm, np.ndarray) and pk_frm.size > 0:
+                    if len(timed_frames) >= 4:
+                        # Thay thế ô giữa gần thời điểm tiêu điểm nhất bằng khung hình gốc sạch sắc nét nhất
+                        mid_candidates = [1, 2]
+                        best_slot = min(mid_candidates, key=lambda idx_m: abs(timed_frames[idx_m][0] - pk_ts_val))
+                        timed_frames[best_slot] = (pk_ts_val, pk_frm)
+                    else:
+                        timed_frames.append((pk_ts_val, pk_frm))
+
+                timed_frames.sort(key=lambda item_tf: item_tf[0])
+                ordered_imgs = [img_tf for _, img_tf in timed_frames]
+                # Giải phóng ngay bộ đệm khung hình đa pha của phân đoạn đã đóng để tiết kiệm RAM
+                s_d["phase_frames"] = {}
+                s_d["clean_phase_frames"] = {}
+                s_d["clean_peak_frame"] = None
+
+                is_quad_built = len(ordered_imgs) >= 2
+                quad_or_single = self.token_guard.build_segment_quad_image(ordered_imgs) if ordered_imgs else None
+                seg_meta_payload = _build_preliminary_seg_meta(seg_i, s_d, is_quad_built)
+
+                try:
+                    seg_res = self.token_guard.analyze_single_segment(
+                        seg_meta=seg_meta_payload,
+                        seg_image=quad_or_single,
+                        prev_segment_summary=""
+                    )
+                except Exception:
+                    seg_res = self.token_guard._synthesize_local_single_segment(seg_meta_payload)
+
+                partial_card = {
+                    "segment_id": seg_meta_payload["segment_id"],
+                    "segment_index": seg_i + 1,
+                    "total_segments": num_segments,
+                    "time_range": seg_meta_payload["time_range"],
+                    "threat_level": seg_res.get("threat_level", "AN TOÀN"),
+                    "threat_score": seg_res.get("threat_score", 1.0),
+                    "detailed_action": seg_res.get("detailed_action", ""),
+                    "macro_narrative": seg_res.get("macro_narrative", ""),
+                    "detailed_narrative": seg_res.get("detailed_narrative", ""),
+                    "model_tier": seg_res.get("model_tier", "")
+                }
+                with seg_results_lock:
+                    incremental_seg_results[seg_i] = seg_res
+                    partial_segments_live.append(partial_card)
+
+                live_trace_logs.append(
+                    f"[SegmentCloudDispatcher] Hoàn tất {seg_meta_payload['segment_id']} ({seg_meta_payload['time_range']}) ➔ {partial_card['threat_level']} ({partial_card['threat_score']}/10)"
+                )
+                if len(live_trace_logs) > 4:
+                    live_trace_logs.pop(0)
+
         def inference_worker():
             nonlocal worker_frame_count, max_danger_score, peak_danger_reason, peak_concurrent_persons, peak_mhi_persistence, peak_convergence, peak_dE_dt, stage2_compute_sec, active_video_roi, last_deck_sample_ts
             is_low_light_active = False
@@ -2364,6 +2514,7 @@ class VideoAnnotatorEngine:
             last_infer_frame_idx = 0
             dup_since_last_infer = 0
             last_close_pair_frame = -9999
+            active_dispatch_seg_idx = 0
             try:
                 while not stop_pipeline.is_set():
                     item = raw_buffer.get(block=True, timeout=0.1)
@@ -2416,6 +2567,33 @@ class VideoAnnotatorEngine:
                     sample_raw_b64 = _encode_live_thumb_b64(frame, max_w=340, quality=65, active_roi=active_video_roi) if should_sample_deck else ""
 
                     if not should_run_infer:
+                        seg_idx = min(len(segments_data) - 1, max(0, int((current_time_sec - start_time) / seg_duration)))
+                        if call_gemini and seg_idx > active_dispatch_seg_idx:
+                            for closed_s_i in range(active_dispatch_seg_idx, seg_idx):
+                                seg_dispatch_queue.put(closed_s_i)
+                            active_dispatch_seg_idx = seg_idx
+                        current_seg = segments_data[seg_idx]
+                        seg_len_s = max(0.1, current_seg["end_sec"] - current_seg["start_sec"])
+                        seg_ratio = (current_time_sec - current_seg["start_sec"]) / seg_len_s
+
+                        # Chụp khung hình gốc sạch TRƯỚC khi vẽ đè hộp bao / khung xương để gửi Gemini Vision
+                        need_clean_phase = (
+                            ("phase_1" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.10) or
+                            ("phase_2" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.38) or
+                            ("phase_3" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.66) or
+                            ("phase_4" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.88)
+                        )
+                        clean_interp_f = _downscale_preview_frame(frame, active_roi=active_video_roi) if need_clean_phase else None
+                        if clean_interp_f is not None:
+                            if "phase_1" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.10:
+                                current_seg["clean_phase_frames"]["phase_1"] = clean_interp_f
+                            if "phase_2" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.38:
+                                current_seg["clean_phase_frames"]["phase_2"] = clean_interp_f
+                            if "phase_3" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.66:
+                                current_seg["clean_phase_frames"]["phase_3"] = clean_interp_f
+                            if "phase_4" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.88:
+                                current_seg["clean_phase_frames"]["phase_4"] = clean_interp_f
+
                         # Nội suy khung hình trung gian: Vẽ lại Bounding Box & Khung xương 17 điểm mượt mà
                         for op in last_draw_ops:
                             op_type = op[0]
@@ -2433,9 +2611,10 @@ class VideoAnnotatorEngine:
                                 _, dbx1, dby1, dbx2, dby2, dcolor, dlabel = op
                                 self.hud.draw_corner_bracket_bbox(frame, dbx1, dby1, dbx2, dby2, dcolor, dlabel, 0.0)
 
-                        seg_idx = min(len(segments_data) - 1, max(0, int((current_time_sec - start_time) / seg_duration)))
-                        current_seg = segments_data[seg_idx]
+                        current_seg["max_concurrent_in_seg"] = max(current_seg.get("max_concurrent_in_seg", 0), last_detected_persons_count)
                         for ent in last_frame_entities:
+                            if "Té ngã" in str(ent.get("action", "")):
+                                current_seg["has_fall_in_seg"] = True
                             c_id_key = ent["canonical_id"]
                             stabilizer.canonical_counts[c_id_key] = stabilizer.canonical_counts.get(c_id_key, 0) + 1
                             if c_id_key not in current_seg["persons_history"]:
@@ -2463,17 +2642,24 @@ class VideoAnnotatorEngine:
                                 current_seg["persons_history"][c_id_key]["defender_count"] += 1
 
                         if last_frame_danger:
-                            current_seg["has_danger"] = True
+                            current_seg["danger_streak"] = current_seg.get("danger_streak", 0) + 1
+                            current_seg["max_danger_streak"] = max(current_seg.get("max_danger_streak", 0), current_seg["danger_streak"])
+                            if current_seg["max_danger_streak"] >= 3:
+                                current_seg["has_danger"] = True
+                        else:
+                            current_seg["danger_streak"] = 0
 
-                        seg_len_s = max(0.1, current_seg["end_sec"] - current_seg["start_sec"])
-                        seg_ratio = (current_time_sec - current_seg["start_sec"]) / seg_len_s
-                        if len(segments_data) == 1:
-                            if "phase_start" not in current_seg["phase_frames"] and seg_ratio >= 0.15:
-                                current_seg["phase_frames"]["phase_start"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
-                            if "phase_mid" not in current_seg["phase_frames"] and seg_ratio >= 0.50:
-                                current_seg["phase_frames"]["phase_mid"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
-                            if "phase_end" not in current_seg["phase_frames"] and seg_ratio >= 0.85:
-                                current_seg["phase_frames"]["phase_end"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                        if "phase_1" not in current_seg["phase_frames"] and seg_ratio >= 0.10:
+                            p1_f = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                            current_seg["phase_frames"]["phase_1"] = p1_f
+                            if current_seg.get("z_preview_frame") is None:
+                                current_seg["z_preview_frame"] = p1_f
+                        if "phase_2" not in current_seg["phase_frames"] and seg_ratio >= 0.38:
+                            current_seg["phase_frames"]["phase_2"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                        if "phase_3" not in current_seg["phase_frames"] and seg_ratio >= 0.66:
+                            current_seg["phase_frames"]["phase_3"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                        if "phase_4" not in current_seg["phase_frames"] and seg_ratio >= 0.88:
+                            current_seg["phase_frames"]["phase_4"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
 
                         sec_slot = round((current_time_sec - start_time) * 2) / 2.0
                         if sec_slot not in heatmap_samples or last_frame_threat_score > heatmap_samples[sec_slot]:
@@ -2497,6 +2683,9 @@ class VideoAnnotatorEngine:
                     if motion_res is None:
                         motion_res = optical_engine.process_frame(frame, current_time_sec, orig_w, orig_h)
                     pending_scene_cut = bool(motion_res.get("is_scene_cut", False))
+
+                    # Trích bản sao thu nhỏ sạch 100% (chưa vẽ khung đỏ / nhãn chữ của YOLO) phục vụ Gemini Vision
+                    clean_preview_frame = _downscale_preview_frame(frame, active_roi=active_video_roi)
 
                     # Chạy YOLOv8-Pose kết hợp ByteTrack trên GPU RTX 5060 hoặc CPU thích ứng (conf=0.25)
                     try:
@@ -2604,28 +2793,42 @@ class VideoAnnotatorEngine:
                             candidates = suppress_duplicate_pose_boxes(candidates, orig_w, orig_h)
                             detected_persons_count = len(candidates)
 
-                            # Đối chiếu Scene Cut với tính liên tục ByteTrack: Nếu chủ thể tiền cảnh vẫn khớp IoU >= 0.35 trên cùng raw_id, đó là lia máy quay chứ không phải cắt cảnh
+                            # Đối chiếu Scene Cut với tính liên tục ByteTrack:
+                            # Chỉ cho phép hủy cờ cắt cảnh nếu biến động bố cục yếu (lia máy nhẹ: grid_corr >= 0.76 và cut_luma_diff < 24)
+                            # VÀ chủ thể khớp chặt cả vị trí (IoU >= 0.55) lẫn tỉ lệ chiều cao (>= 0.78).
+                            # Mọi cú cắt góc máy thực sự (cận cảnh <-> toàn cảnh cùng phòng) đều bắt buộc reset toàn diện vận tốc & bộ ổn định!
                             if pending_scene_cut and anomaly_ranker is not None:
+                                is_strong_structural_cut = (
+                                    float(motion_res.get("grid_corr", 0.0)) < 0.76 or
+                                    float(motion_res.get("cut_luma_diff", 99.0)) >= 24.0
+                                )
                                 has_continuous_track = False
-                                for c_chk in candidates:
-                                    st_prev = anomaly_ranker.track_states.get(c_chk["raw_id"])
-                                    pb = st_prev.get("prev_bbox") if st_prev else None
-                                    if pb is not None:
-                                        cb = c_chk["bbox"]
-                                        ix1, iy1 = max(pb[0], cb[0]), max(pb[1], cb[1])
-                                        ix2, iy2 = min(pb[2], cb[2]), min(pb[3], cb[3])
-                                        inter_a = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-                                        if inter_a > 0:
-                                            ua = max(1, (pb[2] - pb[0]) * (pb[3] - pb[1]) + (cb[2] - cb[0]) * (cb[3] - cb[1]) - inter_a)
-                                            if (inter_a / float(ua)) >= 0.35:
-                                                has_continuous_track = True
-                                                break
+                                if not is_strong_structural_cut:
+                                    for c_chk in candidates:
+                                        st_prev = anomaly_ranker.track_states.get(c_chk["raw_id"])
+                                        pb = st_prev.get("prev_bbox") if st_prev else None
+                                        if pb is not None:
+                                            cb = c_chk["bbox"]
+                                            ph = max(1.0, float(pb[3] - pb[1]))
+                                            ch_b = max(1.0, float(cb[3] - cb[1]))
+                                            if min(ph, ch_b) / max(ph, ch_b) < 0.78:
+                                                continue
+                                            ix1, iy1 = max(pb[0], cb[0]), max(pb[1], cb[1])
+                                            ix2, iy2 = min(pb[2], cb[2]), min(pb[3], cb[3])
+                                            inter_a = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                                            if inter_a > 0:
+                                                ua = max(1, (pb[2] - pb[0]) * (pb[3] - pb[1]) + (cb[2] - cb[0]) * (cb[3] - cb[1]) - inter_a)
+                                                if (inter_a / float(ua)) >= 0.55:
+                                                    has_continuous_track = True
+                                                    break
                                 if has_continuous_track:
                                     pending_scene_cut = False
                                     motion_res["is_scene_cut"] = False
                                 else:
                                     anomaly_ranker.reset_velocities()
                                     st_skeleton_filter.reset()
+                                    temporal_stabilizer.reset()
+                                    last_close_pair_frame = -9999
                                     pending_scene_cut = False
 
                             for c_clean in candidates:
@@ -3089,6 +3292,8 @@ class VideoAnnotatorEngine:
                         if anomaly_ranker is not None:
                             anomaly_ranker.reset_velocities()
                         st_skeleton_filter.reset()
+                        temporal_stabilizer.reset()
+                        last_close_pair_frame = -9999
                         pending_scene_cut = False
 
                     # Cơ chế Cứu hộ Đêm Tối / Khắc Nghiệt (Dark-Scene Optical Fail-Safe):
@@ -3191,9 +3396,14 @@ class VideoAnnotatorEngine:
                         if len(live_trace_logs) > 4:
                             live_trace_logs.pop(0)
 
-                    # Ghi nhận vào phân đoạn timeline tương ứng
+                    # Ghi nhận vào phân đoạn timeline tương ứng & phát hiện mốc đóng phân đoạn để gửi Cloud cuốn chiếu
                     seg_idx = min(len(segments_data) - 1, max(0, int((current_time_sec - start_time) / seg_duration)))
+                    if call_gemini and seg_idx > active_dispatch_seg_idx:
+                        for closed_s_i in range(active_dispatch_seg_idx, seg_idx):
+                            seg_dispatch_queue.put(closed_s_i)
+                        active_dispatch_seg_idx = seg_idx
                     current_seg = segments_data[seg_idx]
+                    current_seg["max_concurrent_in_seg"] = max(current_seg.get("max_concurrent_in_seg", 0), detected_persons_count)
 
                     if motion_res.get("mhi_persistence", 0.0) > peak_mhi_persistence:
                         peak_mhi_persistence = motion_res["mhi_persistence"]
@@ -3218,13 +3428,18 @@ class VideoAnnotatorEngine:
                             last_frame_threat_score = frame_threat_score
 
                     # Tinh hoa SOTA 3: Bắt Đỉnh Xung Kích Động Năng (Peak Derivative Impact Trigger dE/dt)
-                    if motion_res.get("is_impact_shockwave", False) and (detected_persons_count > 0 or is_dark_or_short_clip):
+                    if (
+                        not motion_res.get("is_scene_cut", False)
+                        and motion_res.get("is_impact_shockwave", False)
+                        and (detected_persons_count > 0 or is_dark_or_short_clip)
+                    ):
                         rel_ts = round(current_time_sec - start_time, 2)
                         time_str = format_time(current_time_sec - start_time)
                         downscaled_imp = _downscale_preview_frame(frame, active_roi=active_video_roi)
                         current_seg["impact_keyframes"].append({
                             "ts": rel_ts,
                             "frame": downscaled_imp,
+                            "clean_frame": clean_preview_frame,
                             "dE_dt": motion_res.get("dE_dt", 0.0),
                             "threat_score": max(frame_threat_score, motion_res["motion_threat_score"]),
                             "persons_count": detected_persons_count,
@@ -3257,12 +3472,15 @@ class VideoAnnotatorEngine:
                             current_seg["burst_frames"].append({
                                 "ts": round(current_time_sec - start_time, 2),
                                 "frame": _downscale_preview_frame(frame, active_roi=active_video_roi),
+                                "clean_frame": clean_preview_frame,
                                 "threat_score": frame_threat_score,
                                 "persons_count": detected_persons_count,
                                 "frame_entities": [dict(e) for e in frame_entities]
                             })
     
                     for ent in frame_entities:
+                        if "Té ngã" in str(ent.get("action", "")):
+                            current_seg["has_fall_in_seg"] = True
                         c_id_key = ent["canonical_id"]
                         if c_id_key not in current_seg["persons_history"]:
                             current_seg["persons_history"][c_id_key] = {
@@ -3288,45 +3506,69 @@ class VideoAnnotatorEngine:
                         elif ent.get("role") == "defender":
                             current_seg["persons_history"][c_id_key]["defender_count"] += 1
     
-                    if has_frame_danger:
-                        current_seg["has_danger"] = True
+                    if has_frame_danger and not motion_res.get("is_scene_cut", False):
+                        current_seg["danger_streak"] = current_seg.get("danger_streak", 0) + infer_stride
+                        current_seg["max_danger_streak"] = max(current_seg.get("max_danger_streak", 0), current_seg["danger_streak"])
+                        if current_seg["max_danger_streak"] >= 3:
+                            current_seg["has_danger"] = True
+                    else:
+                        current_seg["danger_streak"] = 0
     
-                    # Thu thập các mốc đa pha thời gian cho phân đoạn (15% Khởi phát, 50% Cao trào, 85% Hệ quả)
-                    # CHỈ áp dụng cho video ngắn 1 phân đoạn duy nhất (len(segments_data) == 1)
+                    # Thu thập 4 mốc đa pha thời gian liên tiếp cho MỌI phân đoạn (10% Mở đầu, 38% Diễn biến, 66% Cao trào, 88% Kết thúc):
+                    # - clean_phase_frames: ảnh gốc sạch 100% gửi Gemini Vision (không bị nhãn chữ HUD/YOLO làm nhiễu)
+                    # - phase_frames: ảnh có Bounding Box / Khung xương dùng cho xem trước giao diện
                     seg_len_s = max(0.1, current_seg["end_sec"] - current_seg["start_sec"])
                     seg_ratio = (current_time_sec - current_seg["start_sec"]) / seg_len_s
-                    if len(segments_data) == 1:
-                        if "phase_start" not in current_seg["phase_frames"] and seg_ratio >= 0.15:
-                            current_seg["phase_frames"]["phase_start"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
-                        if "phase_mid" not in current_seg["phase_frames"] and seg_ratio >= 0.50:
-                            current_seg["phase_frames"]["phase_mid"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
-                        if "phase_end" not in current_seg["phase_frames"] and seg_ratio >= 0.85:
-                            current_seg["phase_frames"]["phase_end"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                    if "phase_1" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.10:
+                        current_seg["clean_phase_frames"]["phase_1"] = clean_preview_frame
+                    if "phase_2" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.38:
+                        current_seg["clean_phase_frames"]["phase_2"] = clean_preview_frame
+                    if "phase_3" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.66:
+                        current_seg["clean_phase_frames"]["phase_3"] = clean_preview_frame
+                    if "phase_4" not in current_seg["clean_phase_frames"] and seg_ratio >= 0.88:
+                        current_seg["clean_phase_frames"]["phase_4"] = clean_preview_frame
 
-                    # Giữ ảnh tiêu biểu có Bounding Box và Khung xương cho phân đoạn (downscaled preview)
-                    # Ưu tiên khung hình ở cùng bậc nguy cơ có đủ cặp đối tượng giao tranh rõ nét nhất
-                    has_people_flag = 1 if detected_persons_count > 0 else 0
-                    is_mid_seg = 1 if (0.12 <= seg_ratio <= 0.88) else 0
-                    threat_tier = 2 if frame_threat_score >= 7.5 else (1 if frame_threat_score >= 4.0 else 0)
-                    has_pair_flag = 1 if len(frame_entities) >= 2 else 0
-                    threat_bucket = round(frame_threat_score * 2.0) / 2.0
-                    frame_rep_key = (
-                        has_people_flag,
-                        threat_tier,
-                        has_pair_flag,
-                        threat_bucket,
-                        is_mid_seg,
-                        min(len(frame_entities), 4),
-                        round(frame_threat_score, 2)
-                    )
-                    prev_rep_key = current_seg.get("peak_rep_key", (-1, -1, -1, -1.0, -1, -1, -1.0))
-                    if current_seg["peak_frame"] is None or frame_rep_key > prev_rep_key:
-                        current_seg["peak_rep_key"] = frame_rep_key
-                        current_seg["peak_threat"] = max(current_seg.get("peak_threat", 0.0), frame_threat_score)
-                        current_seg["peak_frame"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
-                        current_seg["peak_ts"] = round(current_time_sec - start_time, 2)
-                        current_seg["peak_persons_count"] = detected_persons_count
-                        current_seg["peak_entities"] = [dict(e) for e in frame_entities]
+                    if "phase_1" not in current_seg["phase_frames"] and seg_ratio >= 0.10:
+                        p1_f = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                        current_seg["phase_frames"]["phase_1"] = p1_f
+                        if current_seg.get("z_preview_frame") is None:
+                            current_seg["z_preview_frame"] = p1_f
+                    if "phase_2" not in current_seg["phase_frames"] and seg_ratio >= 0.38:
+                        current_seg["phase_frames"]["phase_2"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                    if "phase_3" not in current_seg["phase_frames"] and seg_ratio >= 0.66:
+                        current_seg["phase_frames"]["phase_3"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                    if "phase_4" not in current_seg["phase_frames"] and seg_ratio >= 0.88:
+                        current_seg["phase_frames"]["phase_4"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+
+                    # Giữ ảnh tiêu biểu cho phân đoạn:
+                    # Bỏ qua frame vừa cắt cảnh và chỉ cho phép bậc nguy hiểm (threat_tier = 2) chiếm quyền peak_frame
+                    # khi xung lực nguy hiểm thực sự duy trì ổn định (danger_streak >= 3), triệt tiêu lỗi 1 frame nhiễu cướp ảnh peak!
+                    if not motion_res.get("is_scene_cut", False) or current_seg["peak_frame"] is None:
+                        has_people_flag = 1 if detected_persons_count > 0 else 0
+                        is_mid_seg = 1 if (0.15 <= seg_ratio <= 0.85) else 0
+                        is_sustained_danger = bool(has_frame_danger and current_seg.get("danger_streak", 0) >= 3)
+                        eff_rep_score = frame_threat_score if (frame_threat_score < 7.5 or is_sustained_danger) else 1.5
+                        threat_tier = 2 if is_sustained_danger else (1 if eff_rep_score >= 4.0 else 0)
+                        has_pair_flag = 1 if len(frame_entities) >= 2 else 0
+                        threat_bucket = round(eff_rep_score * 2.0) / 2.0
+                        frame_rep_key = (
+                            has_people_flag,
+                            threat_tier,
+                            is_mid_seg if threat_tier == 0 else has_pair_flag,
+                            has_pair_flag if threat_tier == 0 else threat_bucket,
+                            threat_bucket if threat_tier == 0 else is_mid_seg,
+                            min(len(frame_entities), 4),
+                            round(eff_rep_score, 2)
+                        )
+                        prev_rep_key = current_seg.get("peak_rep_key", (-1, -1, -1, -1.0, -1, -1, -1.0))
+                        if current_seg["peak_frame"] is None or frame_rep_key > prev_rep_key:
+                            current_seg["peak_rep_key"] = frame_rep_key
+                            current_seg["peak_threat"] = max(current_seg.get("peak_threat", 0.0), eff_rep_score)
+                            current_seg["peak_frame"] = _downscale_preview_frame(frame, active_roi=active_video_roi)
+                            current_seg["clean_peak_frame"] = clean_preview_frame
+                            current_seg["peak_ts"] = round(current_time_sec - start_time, 2)
+                            current_seg["peak_persons_count"] = detected_persons_count
+                            current_seg["peak_entities"] = [dict(e) for e in frame_entities]
     
                     # Lấy mẫu Heatmap (mỗi 0.5 giây)
                     sec_slot = round((current_time_sec - start_time) * 2) / 2.0
@@ -3395,6 +3637,12 @@ class VideoAnnotatorEngine:
                 pipeline_errors.append(e_w)
                 stop_pipeline.set()
             finally:
+                # Đóng và đẩy các phân đoạn cuối cùng còn lại sang SegmentCloudDispatcher ngay khi kết thúc luồng suy luận
+                if call_gemini:
+                    if not pipeline_errors:
+                        for closed_s_i in range(active_dispatch_seg_idx, len(segments_data)):
+                            seg_dispatch_queue.put(closed_s_i)
+                    seg_dispatch_queue.put(_SEG_SENTINEL)
                 # Gửi sentinel kết thúc cho Stage 3
                 while not stop_pipeline.is_set():
                     try:
@@ -3430,6 +3678,8 @@ class VideoAnnotatorEngine:
                     stage3_encode_sec += (time.perf_counter() - t_w0)
 
                     if progress_callback and (writer_frame_count % 3 == 0 or writer_frame_count == target_total_frames):
+                        with seg_results_lock:
+                            snap_partials_w = list(partial_segments_live)
                         pipe_live = {
                             "reader_frames": reader_frame_count,
                             "infer_frames": worker_frame_count,
@@ -3446,7 +3696,9 @@ class VideoAnnotatorEngine:
                             ),
                             "cond_signals": raw_buffer.condition_signal_count + writer_buffer.condition_signal_count,
                             "frame_deck": list(live_frame_deck),
-                            "trace_logs": list(live_trace_logs)
+                            "trace_logs": list(live_trace_logs),
+                            "partial_segments": snap_partials_w,
+                            "total_segments": num_segments
                         }
                         try:
                             progress_callback(writer_frame_count, target_total_frames, avg_proc_fps, "Đang phân tích khung hình & trích xuất tư thế...", pipe_live)
@@ -3459,15 +3711,18 @@ class VideoAnnotatorEngine:
                 pipeline_errors.append(e_wr)
                 stop_pipeline.set()
 
-        # Khởi động đồng thời cả 3 luồng Pipeline
+        # Khởi động đồng thời cả 3 luồng Pipeline + Luồng gửi phân tích Cloud cuốn chiếu theo phân đoạn
         t_pipe_wall_start = time.perf_counter()
         t_reader = threading.Thread(target=reader_worker, name="VideoPipeReader", daemon=True)
         t_worker = threading.Thread(target=inference_worker, name="VideoPipeInference", daemon=True)
         t_writer = threading.Thread(target=writer_worker, name="VideoPipeWriter", daemon=True)
+        t_seg_cloud = threading.Thread(target=segment_cloud_worker, name="SegmentCloudDispatcher", daemon=True) if call_gemini else None
 
         t_reader.start()
         t_worker.start()
         t_writer.start()
+        if t_seg_cloud is not None:
+            t_seg_cloud.start()
 
         t_reader.join()
         t_worker.join()
@@ -3643,7 +3898,8 @@ class VideoAnnotatorEngine:
             burst_list = s_data.get("burst_frames", [])
 
             min_req_people = max(1, peak_persons_cnt - 1) if peak_persons_cnt > 0 else 0
-            if impact_list:
+            has_sustained_seg_danger = bool(s_data.get("max_danger_streak", 0) >= 3 or s_data.get("optical_scuffle_detected") or s_data.get("has_fall_in_seg"))
+            if impact_list and (has_sustained_seg_danger or best_frame is None):
                 valid_imps = [imp for imp in impact_list if imp.get("persons_count", 0) >= min_req_people]
                 if valid_imps:
                     top_imp = max(valid_imps, key=lambda x: (x.get("threat_score", 0.0), x.get("persons_count", 0), abs(x.get("dE_dt", 0.0))))
@@ -3686,8 +3942,13 @@ class VideoAnnotatorEngine:
                 top_z = max(z_candidates, key=lambda x: float(x.get("threat_score", 0.0)))
                 z_frame = top_z.get("frame")
             if z_frame is None:
-                z_frame = pf_dict.get("phase_start") if pf_dict.get("phase_start") is not None else (
-                    pf_dict.get("phase_end") if pf_dict.get("phase_end") is not None else s_data["peak_frame"]
+                z_prev = s_data.get("z_preview_frame")
+                p1_f = pf_dict.get("phase_1")
+                p4_f = pf_dict.get("phase_4")
+                z_frame = z_prev if z_prev is not None else (
+                    p1_f if p1_f is not None else (
+                        p4_f if p4_f is not None else s_data["peak_frame"]
+                    )
                 )
             snap_z_filename = f"snap_seg_z_{now_ts}_{idx+1:02d}.jpg"
             snap_z_path = os.path.join(snapshots_dir, snap_z_filename)
@@ -4104,111 +4365,15 @@ class VideoAnnotatorEngine:
                 "calculated_score": final_threat_score
             }
 
-            # Tổng hợp câu văn mô tả tự nhiên dựa trên vị trí không gian & vai trò hành vi, không dùng ID số hay ngoặc đơn
-            def _ent_phrase(e_obj: Dict[str, Any], cap: bool = False) -> str:
-                anc_txt = str(e_obj.get("distinctive_anchor") or "").strip().lower()
-                if "trái" in anc_txt:
-                    base = "người ở phía bên trái"
-                elif "phải" in anc_txt:
-                    base = "người ở phía bên phải"
-                elif "trước" in anc_txt:
-                    base = "người ở phía trước"
-                elif "sau" in anc_txt:
-                    base = "người ở phía sau"
-                elif anc_txt:
-                    base = f"người ở khu vực {anc_txt}"
-                else:
-                    base = "chủ thể trong khung hình"
-                return base[:1].upper() + base[1:] if cap else base
-
-            attackers = [e for e in seg_entities if e.get("severity") == "danger"]
-            defenders = [e for e in seg_entities if e.get("severity") == "warning"]
-            observers = [e for e in seg_entities if e.get("severity") == "safe" and e.get("id") != "KHÔNG GIAN"]
-            actor_detail_clauses = [
-                f"{_ent_phrase(e, cap=True)} — {e.get('role', 'Hoạt động bình thường')}: {e.get('action', 'Vận động tự nhiên').lower()}, {e.get('posture', 'tư thế ổn định').lower()}"
-                for e in seg_entities if e.get("id") != "KHÔNG GIAN"
-            ]
-            actor_detail_sentence = (
-                f"Chi tiết trạng thái trong khoảng {time_range}: " + "; ".join(actor_detail_clauses) + "."
-                if actor_detail_clauses else ""
-            )
-
-            if seg_severity == "danger":
-                if attackers and defenders:
-                    atk_p = _ent_phrase(attackers[0], cap=False)
-                    def_p = _ent_phrase(defenders[0], cap=False)
-                    scene_summary = f"Ghi nhận hành vi tấn công cự ly gần: {atk_p} áp sát và vung đòn tốc độ cao về phía {def_p}, buộc đối phương phải co tay che chắn và nghiêng người né đòn."
-                    if observers:
-                        obs_str = ", ".join([_ent_phrase(o) for o in observers[:2]])
-                        scene_summary += f" Trong khi đó, {obs_str} giữ khoảng cách quan sát sự việc."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, {atk_p} chủ động tiến sát và tung đòn vung tay tốc độ cao hướng thẳng vào {def_p}. "
-                        f"Trước pha ra đòn cự ly gần này, {def_p} phản xạ nâng tay che chắn và lách người lùi bước để tránh đòn. "
-                        f"{actor_detail_sentence}"
-                    ).strip()
-                elif len(attackers) >= 2:
-                    atk_a = _ent_phrase(attackers[0], cap=False)
-                    atk_b = _ent_phrase(attackers[1], cap=False)
-                    scene_summary = f"Xảy ra xô xát trực diện: {atk_a} và {atk_b} áp sát ở cự ly gần, liên tục vung đòn và giằng co quyết liệt."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, {atk_a} và {atk_b} lao vào áp sát, thực hiện các pha ra đòn và vật lộn cường độ cao. "
-                        f"{actor_detail_sentence}"
-                    ).strip()
-                elif attackers:
-                    atk_p = _ent_phrase(attackers[0], cap=False)
-                    scene_summary = f"Ghi nhận hành vi xô xát: {atk_p} lao nhanh về phía trước và vung tay ra đòn mạnh ở cự ly gần."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, {atk_p} bất ngờ lao nhanh tới phía trước với động tác vung đòn tốc độ cao ở khoảng cách rất gần. "
-                        f"{actor_detail_sentence}"
-                    ).strip()
-                else:
-                    scene_summary = "Các cá nhân lao vào áp sát nhau, xuất hiện hành động giằng co và xô đẩy mạnh."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, các cá nhân trong khu vực tiến sát vào nhau kèm theo động tác giằng co và va chạm tay chân trực diện. "
-                        f"{actor_detail_sentence}"
-                    ).strip()
-            elif seg_severity == "warning":
-                if defenders:
-                    def_p = _ent_phrase(defenders[0], cap=False)
-                    scene_summary = f"Tình huống đối đầu căng thẳng: {def_p} nâng hai tay thủ thế trước ngực và nghiêng người giữ khoảng cách với người đối diện."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, {def_p} đưa tay lên ở tư thế cảnh giác và lùi bước để giữ khoảng cách phòng vệ. "
-                        f"{actor_detail_sentence} "
-                        f"Hai bên có biểu hiện đối đầu căng thẳng, cần giám sát chặt chẽ."
-                    ).strip()
-                else:
-                    scene_summary = "Hai bên tiến lại gần đứng đối diện nhau với cử chỉ căng thẳng, có dấu hiệu tranh chấp nhưng chưa tung đòn đánh."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, các cá nhân bước lại gần và đứng đối diện nhau với cử chỉ trao đổi căng thẳng. "
-                        f"{actor_detail_sentence} "
-                        f"Sự việc đang ở giai đoạn đối mặt cự ly gần, chưa ghi nhận pha vung đòn tấn công."
-                    ).strip()
-            else:
-                if len(observers) > 1:
-                    scene_summary = f"Các cá nhân trong khu vực gồm {len(observers)} người đang sinh hoạt, trao đổi và di chuyển tự nhiên, giữ khoảng cách an toàn."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, cả {len(observers)} người trong khung hình duy trì hoạt động trao đổi và di chuyển tự nhiên, ôn hòa. "
-                        f"{actor_detail_sentence} "
-                        f"Không ghi nhận biểu hiện tranh chấp, áp sát gây hấn hay va chạm."
-                    ).strip()
-                elif len(seg_entities) == 1 and seg_entities[0].get("id") != "KHÔNG GIAN":
-                    subj_p = _ent_phrase(seg_entities[0], cap=True)
-                    scene_summary = f"{subj_p} đang {seg_entities[0]['action'].lower()} một cách tự nhiên và ổn định."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, {subj_p.lower()} đang {seg_entities[0]['action'].lower()} với {seg_entities[0].get('posture', 'tư thế ổn định').lower()}. "
-                        f"Không gian xung quanh hoàn toàn bình thường và trật tự."
-                    ).strip()
-                else:
-                    scene_summary = "Không gian yên tĩnh, mọi người giữ vị trí ổn định và sinh hoạt bình thường."
-                    context_description = (
-                        f"Trong khoảng thời gian {time_range}, không gian duy trì sự trật tự và ổn định, mọi người sinh hoạt bình thường."
-                    )
-
-            pred_next = "Mọi người tiếp tục duy trì hoạt động bình thường trong vài giây tiếp theo."
-            if seg_severity == "danger":
-                pred_next = "Tình trạng xô xát có thể tiếp diễn, cần sớm có người đến can ngăn và tách các bên ra."
-            elif seg_severity == "warning":
-                pred_next = "Cần chú ý quan sát xem hai bên có tự lùi ra giữ khoảng cách hay tiếp tục căng thẳng."
+            # Tổng hợp phân tích hành vi 3 bước logic nội bộ (loại bỏ hoàn toàn nhận diện ID / nhân vật)
+            local_seg_synth = self.token_guard._synthesize_local_single_segment({
+                "segment_id": f"SEG-{idx+1:02d}",
+                "time_range": time_range,
+                "local_score": final_threat_score,
+                "local_severity": seg_severity,
+                "has_fall_signal": bool(s_data.get("has_fall_in_seg")),
+                "has_optical_scuffle": bool(s_data.get("optical_scuffle_detected"))
+            })
 
             timeline_segments.append({
                 "segment_id": f"SEG-{idx+1:02d}",
@@ -4216,11 +4381,19 @@ class VideoAnnotatorEngine:
                 "end_sec": round(s_data["end_sec"] - start_time, 1),
                 "snapshot_ts": round(float(best_ts), 2),
                 "time_range": time_range,
-                "scene_summary": scene_summary,
-                "context_description": context_description,
-                "detailed_narrative": context_description,
-                "prediction_next_4s": pred_next,
-                "entities": seg_entities,
+                "detailed_action": local_seg_synth["detailed_action"],
+                "macro_narrative": local_seg_synth["macro_narrative"],
+                "scene_summary": local_seg_synth["macro_narrative"],
+                "behavior_verdict": local_seg_synth["behavior_verdict"],
+                "chronological_mechanics": local_seg_synth["chronological_mechanics"],
+                "impact_assessment": local_seg_synth["impact_assessment"],
+                "context_description": local_seg_synth["detailed_narrative"],
+                "detailed_narrative": local_seg_synth["detailed_narrative"],
+                "prediction_next_4s": local_seg_synth["prediction_next_4s"],
+                "degraded_action": local_seg_synth["degraded_action"],
+                "degraded_narrative": local_seg_synth["degraded_narrative"],
+                "model_tier": local_seg_synth["model_tier"],
+                "entities": [],
                 "severity": seg_severity,
                 "danger_score": final_threat_score,
                 "telemetry_breakdown": telemetry_breakdown,
@@ -4237,8 +4410,6 @@ class VideoAnnotatorEngine:
             if nearby:
                 avg_nearby = sum(nearby) / len(nearby)
                 max_nearby = max(nearby)
-                # Nếu tại điểm hiện tại hoặc lân cận có xung lực nguy hiểm (>= 6.0),
-                # bảo toàn đỉnh nhọn để phản ánh đúng thực tế va chạm/đòn đánh trên đồ thị
                 if raw_v >= 6.0:
                     smoothed_scores[s_k] = max(raw_v, 0.20 * avg_nearby + 0.80 * max_nearby)
                 elif max_nearby >= 7.0:
@@ -4259,184 +4430,53 @@ class VideoAnnotatorEngine:
                 "level": level
             })
 
-        # Gọi TokenGuard để chẩn đoán tổng hợp và mô tả thị giác chi tiết nếu được bật
+        # Đồng bộ kết quả phân tích cuốn chiếu từng phân đoạn từ SegmentCloudDispatcher (0ms batch bottleneck)
         gemini_result = {}
         is_global_safe = False
         if call_gemini:
-            if any(s.get("optical_scuffle_detected") for s in segments_data):
-                video_meta["optical_alert"] = "Động cơ Dòng quang học (Optical Motion Engine) ghi nhận xung lực động học và độ hỗn loạn đối kháng cực mạnh (dấu hiệu xô xát/ẩu đả bạo lực trong điều kiện thiếu sáng/mờ nhòe)."
+            if t_seg_cloud is not None:
+                if t_seg_cloud.is_alive() and progress_callback:
+                    try:
+                        with seg_results_lock:
+                            done_cnt = len(partial_segments_live)
+                        progress_callback(
+                            processed_count,
+                            target_total_frames,
+                            30.0,
+                            f"Đang hoàn tất phân tích hành vi ({done_cnt}/{num_segments} phân đoạn)..."
+                        )
+                    except TypeError:
+                        progress_callback(processed_count, target_total_frames, 30.0)
+                t_seg_cloud.join()
 
-            # Thu thập keyframes từ từng phân đoạn timeline (Multi-Image Batch Request):
-            # BẢO ĐẢM mọi phân đoạn (SEG-01 .. SEG-N) đều có ảnh đại diện đỉnh điểm để TokenGuard chọn đúng các phân đoạn nguy hiểm nhất,
-            # tuyệt đối không để 1-2 phân đoạn đầu chiếm hết mảng khiến các phân đoạn sau bị cắt cụt.
-            segment_keyframes = []
-            for idx, s_data in enumerate(segments_data):
-                s_id = f"SEG-{idx+1:02d}"
-                t_rng = f"{format_time(s_data['start_sec'] - start_time)} - {format_time(s_data['end_sec'] - start_time)}"
-                burst_list = s_data.get("burst_frames", [])
-                impact_list = s_data.get("impact_keyframes", [])
-                seg_local_score = float(timeline_segments[idx].get("danger_score", 0.0)) if idx < len(timeline_segments) else 0.0
-                seg_best_score = max(float(s_data.get("peak_threat", 0.0)), seg_local_score)
-
-                if len(segments_data) == 1:
-                    if impact_list:
-                        sorted_impacts = sorted(impact_list, key=lambda x: abs(x.get("dE_dt", 0.0)), reverse=True)
-                        for imp in sorted_impacts[:2]:
-                            ts_val = imp["ts"]
-                            k_frame = imp["frame"]
-                            segment_keyframes.append({
-                                "segment_id": f"{s_id} (Xung kích T={ts_val:.1f}s)",
-                                "time_range": t_rng,
-                                "timestamp": ts_val,
-                                "frame": k_frame,
-                                "threat_score": max(seg_best_score, float(imp.get("threat_score", 8.0)))
-                            })
-                            if ts_val not in candidate_keyframes:
-                                candidate_keyframes.add_candidate(ts_val, k_frame, threat_score=imp.get("threat_score", 8.0))
-                    if (clip_duration <= 7.0 or s_data.get("optical_scuffle_detected") or s_data.get("has_danger")) and len(burst_list) >= 3:
-                        if len(burst_list) > 6:
-                            step = len(burst_list) / 6.0
-                            selected_burst = [burst_list[int(i * step)] for i in range(6)]
-                        else:
-                            selected_burst = burst_list
-                        for bf in selected_burst:
-                            ts_val = bf["ts"]
-                            k_frame = bf["frame"]
-                            segment_keyframes.append({
-                                "segment_id": f"{s_id} (T={ts_val:.1f}s)",
-                                "time_range": t_rng,
-                                "timestamp": ts_val,
-                                "frame": k_frame,
-                                "threat_score": max(seg_best_score, float(bf.get("threat_score", 5.0)))
-                            })
-                            if ts_val not in candidate_keyframes:
-                                candidate_keyframes.add_candidate(ts_val, k_frame, threat_score=bf.get("threat_score", 5.0))
-                    elif s_data.get("phase_frames"):
-                        pf = s_data["phase_frames"]
-                        for p_key, p_lbl, p_frac in [("phase_start", "Khởi phát", 0.15), ("phase_mid", "Cao trào", 0.50), ("phase_end", "Hệ quả", 0.85)]:
-                            f_img = pf.get(p_key) if pf.get(p_key) is not None else s_data.get("peak_frame")
-                            if f_img is not None:
-                                p_ts = round((s_data["start_sec"] - start_time) + p_frac * (s_data["end_sec"] - s_data["start_sec"]), 2)
-                                segment_keyframes.append({
-                                    "segment_id": f"{s_id} ({p_lbl})",
-                                    "time_range": t_rng,
-                                    "timestamp": p_ts,
-                                    "frame": f_img,
-                                    "threat_score": seg_best_score
-                                })
-                                if p_ts not in candidate_keyframes:
-                                    candidate_keyframes.add_candidate(p_ts, f_img, threat_score=6.0)
-                    elif s_data["peak_frame"] is not None:
-                        ts_mid = s_data.get("peak_ts", round(s_data["start_sec"] - start_time, 2))
-                        k_frame = s_data["peak_frame"]
-                        if ts_mid not in candidate_keyframes:
-                            candidate_keyframes.add_candidate(ts_mid, k_frame, threat_score=seg_best_score)
-                        segment_keyframes.append({
-                            "segment_id": s_id,
-                            "time_range": t_rng,
-                            "timestamp": ts_mid,
-                            "frame": k_frame,
-                            "threat_score": seg_best_score
-                        })
-                else:
-                    # Video nhiều phân đoạn (2 .. N phân đoạn): Dùng ĐÚNG khung hình đã lưu thành ảnh đại diện (snapshot_url) của phân đoạn
-                    best_frame = s_data.get("peak_frame")
-                    best_ts = s_data.get("peak_ts", round((s_data["start_sec"] + s_data["end_sec"]) / 2.0 - start_time, 2))
-                    if best_frame is not None:
-                        if best_ts not in candidate_keyframes:
-                            candidate_keyframes.add_candidate(best_ts, best_frame, threat_score=seg_best_score)
-                        segment_keyframes.append({
-                            "segment_id": s_id,
-                            "time_range": t_rng,
-                            "timestamp": best_ts,
-                            "frame": best_frame,
-                            "threat_score": seg_best_score
-                        })
-
-            # Giải phóng toàn bộ khung hình ảnh trong segments_data để triệt tiêu bộ nhớ tích tụ
+            # Giải phóng triệt để toàn bộ khung hình tạm trong segments_data
             for s in segments_data:
                 s["peak_frame"] = None
+                s["clean_peak_frame"] = None
+                s["z_preview_frame"] = None
                 s["burst_frames"] = []
                 s["impact_keyframes"] = []
                 s["phase_frames"] = {}
+                s["clean_phase_frames"] = {}
 
-            peak_kfs = self.token_guard.select_peak_keyframes(
-                event_log=threat_event_log,
-                candidate_frames=candidate_keyframes,
-                max_keyframes=3
-            )
-
-            segment_info_list = []
-            for s in timeline_segments:
-                tb_s = s.get("telemetry_breakdown", {})
-                snap_actors = []
-                for ent_s in s.get("entities", []):
-                    if ent_s.get("id") == "KHÔNG GIAN":
-                        continue
-                    cp_hint = f", Đối diện gần: {ent_s['clash_partner']}" if ent_s.get("clash_partner") else ""
-                    k_hint = f", Động năng K={ent_s.get('max_k', 0.0)}" if ent_s.get("max_k") is not None else ""
-                    anc_s = ent_s.get("distinctive_anchor") or "Trung tâm"
-                    snap_actors.append(
-                        f"{ent_s.get('role', 'Chủ thể')} [Vị trí: {anc_s}{cp_hint}{k_hint}]"
-                    )
-                segment_info_list.append({
-                    "segment_id": s["segment_id"],
-                    "time_range": s["time_range"],
-                    "snapshot_ts": s.get("snapshot_ts", 0.0),
-                    "entity_count": len([e for e in s.get("entities", []) if e.get("id") != "KHÔNG GIAN"]),
-                    "snapshot_actors": "; ".join(snap_actors) if snap_actors else "Không gian trống",
-                    "local_score": s.get("danger_score", 0.0),
-                    "local_severity": s.get("severity", "safe"),
-                    "local_summary": s.get("scene_summary", ""),
-                    "local_prediction": s.get("prediction_next_4s", ""),
-                    "max_velocity": tb_s.get("max_velocity", 0),
-                    "min_distance": tb_s.get("min_distance", 180)
-                })
-
-            actor_hints = []
-            for idx_h, cid in enumerate(dominant_c_ids):
-                trk = stabilizer.active_tracks.get(cid, {})
-                cx = trk.get("cx", orig_w / 2.0)
-                nx = cx / float(max(1, orig_w))
-                h_list = trk.get("heights", [100])
-                avg_h = sum(h_list) / max(1, len(h_list))
-                pos_desc = "Bên trái" if nx < 0.38 else ("Bên phải" if nx > 0.62 else "Trung tâm")
-                actor_hints.append({
-                    "slot_index": idx_h + 1,
-                    "nx": nx,
-                    "avg_h": avg_h,
-                    "position": pos_desc,
-                    "role_hint": stabilizer.get_role(cid)
-                })
-            if len(actor_hints) == 2 and actor_hints[0]["position"] == actor_hints[1]["position"]:
-                if actor_hints[0]["nx"] <= actor_hints[1]["nx"]:
-                    actor_hints[0]["position"] = "Bên trái"
-                    actor_hints[1]["position"] = "Bên phải"
-                else:
-                    actor_hints[0]["position"] = "Bên phải"
-                    actor_hints[1]["position"] = "Bên trái"
-
-            max_h = max([a["avg_h"] for a in actor_hints]) if actor_hints else 100
-            for a in actor_hints:
-                if a["avg_h"] < 0.70 * max_h:
-                    a["size_desc"] = "vóc dáng trẻ em / người nhỏ"
-                else:
-                    a["size_desc"] = "vóc dáng người lớn"
-            video_meta["actor_hints"] = actor_hints
-
-            if progress_callback:
-                try:
-                    progress_callback(processed_count, target_total_frames, 30.0, "Đang phân tích ngữ cảnh qua Gemini Multimodal AI...")
-                except TypeError:
-                    progress_callback(processed_count, target_total_frames, 30.0)
-
-            gemini_result = self.token_guard.synthesize_video_report(
-                video_metadata=video_meta,
-                event_summary=threat_event_log,
-                peak_keyframes=peak_kfs,
-                segment_info=segment_info_list,
-                segment_keyframes=segment_keyframes
-            )
+            ordered_seg_results: List[Dict[str, Any]] = []
+            with seg_results_lock:
+                for idx_ord in range(len(timeline_segments)):
+                    if idx_ord in incremental_seg_results:
+                        ordered_seg_results.append(dict(incremental_seg_results[idx_ord]))
+                    else:
+                        ts_seg = timeline_segments[idx_ord]
+                        s_d_ord = segments_data[idx_ord] if idx_ord < len(segments_data) else {}
+                        ordered_seg_results.append(
+                            self.token_guard._synthesize_local_single_segment({
+                                "segment_id": ts_seg["segment_id"],
+                                "time_range": ts_seg["time_range"],
+                                "local_score": ts_seg.get("danger_score", 0.0),
+                                "local_severity": ts_seg.get("severity", "safe"),
+                                "has_fall_signal": bool(s_d_ord.get("has_fall_in_seg")),
+                                "has_optical_scuffle": bool(s_d_ord.get("optical_scuffle_detected"))
+                            })
+                        )
 
             if progress_callback:
                 try:
@@ -4444,116 +4484,12 @@ class VideoAnnotatorEngine:
                 except TypeError:
                     progress_callback(processed_count, target_total_frames, 30.0)
 
-            def _strip_id_and_parens(txt: Any) -> str:
-                if not txt:
-                    return ""
-                s_val = str(txt)
-                s_val = re.sub(r'\[?\bID\s*#?\s*\d+\b\]?', '', s_val, flags=re.IGNORECASE)
-                s_val = re.sub(r'\b(?:Đối tượng|Chủ thể|Người tham gia)\s*#?\s*\d+\b', '', s_val, flags=re.IGNORECASE)
-                s_val = re.sub(r'Vị trí trên ảnh\s*:\s*', '', s_val, flags=re.IGNORECASE)
-                s_val = re.sub(r'\([^)]*\)', '', s_val)
-                s_val = re.sub(r'\s{2,}', ' ', s_val).strip(' ·-—:,;/[]')
-                return s_val
-
-            def _norm_spatial_key(txt: Any) -> str:
-                low = str(txt or "").lower()
-                if "trái" in low or "left" in low:
-                    return "left"
-                if "phải" in low or "right" in low:
-                    return "right"
-                if "trước" in low or "front" in low or "gần" in low:
-                    return "front"
-                if "sau" in low or "back" in low or "xa" in low:
-                    return "back"
-                if "giữa" in low or "trung tâm" in low or "center" in low:
-                    return "center"
-                return ""
-
-            # Áp dụng Gemini Visual Grounding (vai trò hành vi & vị trí không gian thực tế, tuyệt đối không bịa thêm chủ thể thứ 3, thứ 4)
-            detected_actors = [a for a in (gemini_result.get("detected_actors") or []) if isinstance(a, dict)]
-            max_actors_allowed = 4 if is_crowd_scene else (min(4, actual_person_count) if actual_person_count > 0 else 4)
-            if detected_actors:
-                capped_actors = detected_actors[:max_actors_allowed]
-                stabilizer.apply_gemini_actors(capped_actors)
-                all_detected_entities = []
-                synced_gemini_actors = []
-                for idx_a, ga_act in enumerate(capped_actors):
-                    hint_pos = actor_hints[idx_a]["position"] if idx_a < len(actor_hints) else ""
-                    raw_lbl = _strip_id_and_parens(ga_act.get("actor_label", ""))
-                    raw_role = _strip_id_and_parens(ga_act.get("role", ""))
-                    raw_anc = _strip_id_and_parens(
-                        stabilizer.sanitize_anchor(
-                            ga_act.get("distinctive_anchor") or ga_act.get("spatial_anchor") or ""
-                        )
-                    ) or hint_pos
-                    raw_act = _strip_id_and_parens(ga_act.get("true_action", "")) or "Hoạt động bình thường"
-                    raw_post = _strip_id_and_parens(ga_act.get("posture_desc", "")) or "Tư thế tự nhiên"
-
-                    role_display = raw_role or raw_lbl or (actor_hints[idx_a]["role_hint"] if idx_a < len(actor_hints) else "Hoạt động bình thường")
-                    label_display = raw_lbl if (raw_lbl and raw_lbl.lower() != role_display.lower()) else role_display
-                    all_detected_entities.append(f"{label_display} · {raw_anc}" if raw_anc else label_display)
-                    synced_gemini_actors.append({
-                        "actor_index": idx_a + 1,
-                        "actor_label": label_display,
-                        "distinctive_anchor": raw_anc,
-                        "role": role_display,
-                        "true_action": raw_act,
-                        "posture_desc": raw_post
-                    })
-
-                if len(synced_gemini_actors) == 2 and synced_gemini_actors[0]["distinctive_anchor"] == synced_gemini_actors[1]["distinctive_anchor"]:
-                    synced_gemini_actors[0]["distinctive_anchor"] = "Bên trái"
-                    synced_gemini_actors[1]["distinctive_anchor"] = "Bên phải"
-                    all_detected_entities = [
-                        f"{a['actor_label']} · {a['distinctive_anchor']}" for a in synced_gemini_actors
-                    ]
-                gemini_result["detected_actors"] = synced_gemini_actors
-
-                # Chỉ đồng bộ hành động tĩnh trên video ngắn 1 phân đoạn duy nhất
-                if len(timeline_segments) == 1:
-                    for seg in timeline_segments:
-                        for ent in seg.get("entities", []):
-                            c_id = ent.get("canonical_id")
-                            if c_id and c_id in clean_id_map:
-                                custom_action = _strip_id_and_parens(stabilizer.get_custom_action(c_id))
-                                if custom_action:
-                                    act_low = custom_action.lower()
-                                    is_agg = any(w in act_low for w in ["tấn công", "xô", "đánh", "giằng co", "va chạm", "vung", "đấm", "đá"])
-                                    if (is_agg and (seg.get("severity") == "danger" or ent.get("severity") == "danger")) or (not is_agg and seg.get("severity") == "safe"):
-                                        ent["action"] = custom_action
-                                custom_posture = _strip_id_and_parens(stabilizer.get_custom_posture(c_id))
-                                if custom_posture:
-                                    post_low = custom_posture.lower()
-                                    is_agg_p = any(w in post_low for w in ["tấn công", "áp sát", "giằng co", "né đòn", "chắn đỡ", "sụp đổ"])
-                                    if (is_agg_p and seg.get("severity") in ("danger", "warning")) or (not is_agg_p and seg.get("severity") == "safe"):
-                                        ent["posture"] = custom_posture
-
-            # Ghép phân tích chi tiết cấp Vĩ Mô (Macro Narrative), Nhận diện Vũ khí & Hiệu chỉnh Từng Chủ Thể (segment_actors) theo vị trí không gian
-            gemini_analyses_raw = [a for a in gemini_result.get("segment_analyses", []) if isinstance(a, dict)]
-            gemini_analyses = {}
-            for a in gemini_analyses_raw:
-                sid_str = str(a.get("segment_id", ""))
-                gemini_analyses[sid_str] = a
-                m_dig = re.search(r'\d+', sid_str)
-                if m_dig:
-                    num_val = int(m_dig.group(0))
-                    gemini_analyses[f"SEG-{num_val:02d}"] = a
-                    gemini_analyses[f"SEG-{num_val}"] = a
-                    gemini_analyses[str(num_val)] = a
-
             for seg_idx_t, seg in enumerate(timeline_segments):
-                s_id = seg["segment_id"]
                 orig_s_data = segments_data[seg_idx_t] if seg_idx_t < len(segments_data) else {}
                 local_orig_sev = seg.get("severity", "safe")
                 local_orig_score = float(seg.get("danger_score", 0.0))
+                ga = ordered_seg_results[seg_idx_t] if seg_idx_t < len(ordered_seg_results) else None
 
-                ga = None
-                if s_id in gemini_analyses:
-                    ga = gemini_analyses[s_id]
-                elif len(gemini_analyses_raw) == len(timeline_segments) and seg_idx_t < len(gemini_analyses_raw):
-                    ga = gemini_analyses_raw[seg_idx_t]
-
-                # Kiểm tra bằng chứng động học 30fps trên toàn phân đoạn (phát hiện cú vung đòn tốc độ cao giữa các nhịp snapshot tĩnh)
                 p_hist = orig_s_data.get("persons_history", {})
                 max_p_danger_cnt = max((p.get("danger_count", 0) for p in p_hist.values()), default=0)
                 tb_seg = seg.get("telemetry_breakdown", {})
@@ -4571,55 +4507,36 @@ class VideoAnnotatorEngine:
                     g_lvl = str(ga.get("threat_level", "")).upper()
                     ga_threat_score = float(ga.get("threat_score", 0.0))
                     w_det = ga.get("weapon_detected")
-                    has_w_det = bool(w_det and str(w_det).lower() not in ["null", "none", "không có", "không", "false"])
-
-                    ga_seg_actors_raw = [
-                        sa for sa in (ga.get("segment_actors") or [])
-                        if isinstance(sa, dict)
-                    ][:max_actors_allowed]
-                    ga_danger_actors = 0
-                    ga_warn_actors = 0
-                    ga_safe_actors = 0
-                    ga_actor_combat_text = False
-                    for sa_item in ga_seg_actors_raw:
-                        sa_s = str(sa_item.get("severity") or "").strip().lower()
-                        sa_r_a = f"{sa_item.get('role', '')} {sa_item.get('action', '')} {sa_item.get('posture', '')}".lower()
-                        if sa_s in ("danger", "nguy hiểm", "nguy hiem"):
-                            ga_danger_actors += 1
-                        elif sa_s in ("warning", "cảnh báo", "canh bao"):
-                            ga_warn_actors += 1
-                        else:
-                            ga_safe_actors += 1
-                        if any(w in sa_r_a for w in [
-                            "chủ động tấn công", "vung đòn", "vung tay đấm", "vung đấm", "ra đòn",
-                            "tung đòn", "đấm", "đá", "xô xát trực tiếp", "vật lộn", "ẩu đả"
-                        ]):
-                            ga_actor_combat_text = True
-                    ga_total_actors = ga_danger_actors + ga_warn_actors + ga_safe_actors
-
-                    raw_det_nar = str(ga.get("detailed_narrative") or "").strip()
-                    raw_ctx_desc = str(ga.get("context_description") or "").strip()
-                    raw_focal = str(ga.get("focal_actors_desc") or "").strip()
-                    detailed_nar = raw_det_nar or raw_ctx_desc or str(ga.get("macro_narrative") or ga.get("detailed_action") or "").strip()
-                    if raw_focal and raw_focal.lower() not in detailed_nar.lower() and len(detailed_nar) < 160:
-                        detailed_nar = f"{detailed_nar} Trọng tâm: {raw_focal}."
-
-                    macro_sum = ga.get("macro_narrative") or ga.get("detailed_action") or detailed_nar
-                    nar_low = f"{detailed_nar or ''} {macro_sum or ''} {ga.get('detailed_action', '')}".lower()
-
-                    # Nhận diện hành vi vung đòn tấn công cự ly gần kể cả khi đối phương lách né được ("đánh chưa trúng người")
-                    strike_attempt_phrases = [
-                        "vung tay đấm", "vung đấm", "tung cú đấm", "tung đòn", "ra đòn",
-                        "vung đòn", "vung chân đá", "tung cú đá", "lao vào đánh", "lao tới đánh",
-                        "vung tay đánh", "vung tay tấn công", "né đòn", "lách né", "tránh đòn",
-                        "né cú đấm", "đấm trượt", "đánh hụt", "hụt đòn"
-                    ]
-                    has_active_strike_attempt = (
-                        any(p in nar_low for p in strike_attempt_phrases) or
-                        (ga_actor_combat_text and seg_k_val >= 1.75)
+                    w_low_chk = str(w_det).strip().lower() if w_det else ""
+                    has_w_det = bool(
+                        w_low_chk
+                        and w_low_chk not in (
+                            "null", "none", "không có", "không", "false", "tay không", "trống",
+                            "bút", "viết", "sách", "vở", "tập", "thước", "điện thoại", "cặp", "balo", "phấn", "khăn"
+                        )
+                        and not any(bk in w_low_chk for bk in ("không phát hiện", "không thấy", "tay không", "bút ", "sách ", "điện thoại"))
                     )
 
-                    # Loại bỏ mệnh đề phủ định tiếng Việt trước khi xét từ khóa bạo lực
+                    verdict_txt = TokenGuard._strip_parens_and_ids(ga.get("behavior_verdict") or "")
+                    mechanics_txt = TokenGuard._strip_parens_and_ids(ga.get("chronological_mechanics") or "")
+                    impact_txt = TokenGuard._strip_parens_and_ids(ga.get("impact_assessment") or "")
+                    raw_det_nar = TokenGuard._strip_parens_and_ids(ga.get("detailed_narrative") or "")
+                    detailed_nar = raw_det_nar or " ".join([p for p in (verdict_txt, mechanics_txt, impact_txt) if p]).strip()
+                    macro_sum = TokenGuard._strip_parens_and_ids(ga.get("macro_narrative") or ga.get("detailed_action") or detailed_nar)
+                    nar_low = f"{detailed_nar} {macro_sum} {ga.get('detailed_action', '')}".lower()
+
+                    strike_attempt_phrases = [
+                        "vung tay đấm", "vung đấm", "tung cú đấm", "tung đòn", "ra đòn",
+                        "vung đòn", "vung chân đá", "tung cú đá", "đạp mạnh", "lên gối",
+                        "lao vào đánh", "lao tới đánh", "vung tay đánh", "vung tay tấn công",
+                        "né đòn", "lách né", "tránh đòn", "né cú đấm", "đấm trượt", "đánh hụt", "hụt đòn"
+                    ]
+                    fall_collapse_phrases = [
+                        "ngã quỵ", "té ngã", "ngã sụp", "ngất xỉu", "bất tỉnh", "bị đánh ngã", "ngã vật", "đổ gục"
+                    ]
+                    has_active_strike_attempt = any(p in nar_low for p in strike_attempt_phrases)
+                    has_visual_fall = any(p in nar_low for p in fall_collapse_phrases)
+
                     nar_clean_for_combat = re.sub(
                         r'(?:chưa|không)\s+(?:có|ghi nhận|xảy ra|phát hiện|thấy|xuất hiện|hề|tồn tại)[^.,;!\n]*',
                         ' ',
@@ -4631,90 +4548,64 @@ class VideoAnnotatorEngine:
                         "chưa ghi nhận xung đột", "không ghi nhận xung đột", "chưa có xung đột", "không có xung đột",
                         "chưa có hành vi", "không có hành vi", "không có dấu hiệu", "chưa có dấu hiệu",
                         "chưa đánh", "chưa ra đòn", "chưa tấn công", "không tấn công", "không đánh nhau",
-                        "nguy cơ bùng phát", "tiềm ẩn nguy cơ", "sắp bùng phát", "dấu hiệu bùng phát",
-                        "kích hoạt cảnh báo sớm", "căng thẳng lời nói", "tranh cãi gay gắt"
+                        "chưa hề tung đòn", "nguy cơ bùng phát", "tiềm ẩn nguy cơ", "sắp bùng phát",
+                        "căng thẳng lời nói", "tranh cãi gay gắt"
                     ]:
                         nar_clean_for_combat = nar_clean_for_combat.replace(neg_p, " ")
 
-                    has_explicit_no_contact = (not has_active_strike_attempt) and any(p in nar_low for p in [
+                    has_explicit_no_contact = (not has_active_strike_attempt and not has_visual_fall) and any(p in nar_low for p in [
                         "chưa có va chạm", "chưa xảy ra va chạm", "chưa có xô xát", "chưa xảy ra xô xát",
                         "chưa ghi nhận xung đột", "không ghi nhận xung đột", "chưa có xung đột", "không có xung đột",
-                        "chưa có hành vi", "không có dấu hiệu xung đột", "tương tác bình thường", "sinh hoạt bình thường",
+                        "chưa hề tung đòn", "tương tác bình thường", "sinh hoạt bình thường",
                         "chưa đánh", "chưa ra đòn", "mới dừng ở mức", "căng thẳng lời nói"
                     ])
                     has_pre_conflict_tension = any(p in nar_clean_for_combat for p in [
-                        "căng thẳng lời nói", "chỉ tay", "tiến lại gần", "tiếp cận", "đối mặt", "tranh cãi",
-                        "tranh chấp", "áp sát", "thủ thế", "đối đầu", "căng thẳng"
+                        "căng thẳng lời nói", "chỉ tay sát", "quát tháo", "thách thức", "tranh cãi",
+                        "tranh chấp", "túm áo", "túm cổ áo", "thủ thế", "đối đầu gay gắt", "tiền xung đột"
                     ])
 
-                    has_visual_weapon = has_w_det or any(w in nar_clean_for_combat for w in ["gậy", "dao", "hung khí", "vũ khí", "thanh sắt", "ống tuýp", "ném ghế", "đập ghế"])
-                    has_visual_combat = has_active_strike_attempt or (
-                        (not has_explicit_no_contact) and (
-                            ga_actor_combat_text or any(
-                                w in nar_clean_for_combat for w in [
-                                    "tấn công", "xô đẩy", "xô xát", "giằng co", "đánh nhau", "đấm", "đá",
-                                    "tát", "bùng nổ", "vung tay đánh", "vật lộn", "va chạm mạnh", "ẩu đả"
-                                ]
-                            )
+                    # Tuyệt đối chỉ ghi nhận hung khí từ trường JSON weapon_detected tường minh (triệt tiêu lỗi khớp âm tiết "dao" trong "dao động")
+                    has_visual_weapon = has_w_det
+                    has_visual_combat = has_active_strike_attempt or has_visual_fall or (
+                        (not has_explicit_no_contact) and any(
+                            w in nar_clean_for_combat for w in [
+                                "tấn công", "xô đẩy mạnh", "xô xát", "giằng co", "đánh nhau", "đấm", "đá",
+                                "tát", "vung tay đánh", "vật lộn", "va chạm thể xác", "ẩu đả"
+                            ]
                         )
                     )
                     has_visual_deescalation = any(w in nar_low for w in ["tách nhau", "tách ra", "giãn cách", "tản ra", "hạ nhiệt", "can ngăn", "lùi lại"]) and not has_visual_combat
                     has_visual_calm = (
-                        any(w in nar_low for w in ["ổn định", "ngồi tại bàn", "ghế ngồi", "ngồi học", "trò chuyện", "quan sát", "tập trung", "khôi phục", "bình thường", "cúi đầu", "trở về", "chỉnh trang", "nhẹ nhàng", "di chuyển nhẹ", "di chuyển qua lại", "đứng và ngồi"])
+                        any(w in nar_low for w in ["ổn định", "ngồi tại bàn", "ghế ngồi", "ngồi học", "ngồi làm việc", "trò chuyện", "ôn hòa", "tự nhiên", "bình thường", "thư giãn"])
                         and not has_visual_weapon
                         and not has_visual_combat
                         and not has_pre_conflict_tension
                     )
 
-                    # Nếu 1 ảnh tĩnh snapshot chụp đúng khoảnh khắc lách né giữa các cú đấm, nhưng Gemini xác nhận hai bên đang giao tranh/tấn công
-                    # VÀ chuỗi động học 30fps xác thực có nhiều frame vung đòn tốc độ cao áp sát (seg_k_val >= 2.35, seg_c_val >= 2.1):
-                    # BẢO TOÀN PHÁN QUYẾT NGUY HIỂM (>= 8.0) thay vì hạ nhầm xuống CẢNH BÁO!
                     kinematic_strike_verified_over_static_snap = (
                         has_verified_multi_combat and
                         seg_k_val >= 2.35 and
                         seg_c_val >= 2.1 and
                         not has_visual_calm and
                         not has_visual_deescalation and
-                        (
-                            ga_danger_actors > 0 or
-                            ga_actor_combat_text or
-                            (g_lvl in ("NGUY HIỂM", "DANGER") and not has_pre_conflict_tension)
-                        )
+                        g_lvl in ("NGUY HIỂM", "DANGER")
                     )
                     if kinematic_strike_verified_over_static_snap:
                         has_explicit_no_contact = False
                         has_visual_combat = True
 
-                    # Hiệu chỉnh Đa phương thức:
-                    # 0A. Gemini xác nhận TẤT CẢ đều AN TOÀN (0 danger, 0 warning) và không có giao tranh -> Vớt về AN TOÀN
-                    if ga_total_actors > 0 and ga_danger_actors == 0 and ga_warn_actors == 0 and not has_visual_weapon and not has_visual_combat:
+                    if has_explicit_no_contact and not has_visual_weapon and not kinematic_strike_verified_over_static_snap:
                         has_w_det = False
-                        if has_pre_conflict_tension:
+                        if has_pre_conflict_tension or g_lvl in ("CẢNH BÁO", "WARNING"):
                             g_lvl = "CẢNH BÁO"
-                            ga_threat_score = round(min(5.5, max(4.5, ga_threat_score if 4.2 <= ga_threat_score <= 5.8 else 4.8)), 1)
-                        else:
-                            g_lvl = "AN TOÀN"
-                            ga_threat_score = round(min(2.0, max(0.8, ga_threat_score if 0.4 <= ga_threat_score <= 2.4 else 1.2)), 1)
-                    # 0B. Văn bản khẳng định rõ chưa có hành vi ra đòn và không có pha vung đòn động học cự ly gần:
-                    elif has_explicit_no_contact and not has_visual_weapon and not kinematic_strike_verified_over_static_snap:
-                        has_w_det = False
-                        if has_pre_conflict_tension or ga_warn_actors > 0:
-                            g_lvl = "CẢNH BÁO"
-                            ga_threat_score = round(min(5.6, max(4.5, ga_threat_score if 4.2 <= ga_threat_score <= 5.8 else 5.0)), 1)
+                            ga_threat_score = round(min(5.8, max(4.5, ga_threat_score if 4.2 <= ga_threat_score <= 6.0 else 5.0)), 1)
                         else:
                             g_lvl = "AN TOÀN"
                             ga_threat_score = round(min(2.0, max(0.8, local_orig_score if local_orig_score < 2.5 else 1.2)), 1)
-                    # 1. Mắt thị giác Gemini xác nhận bối cảnh yên bình / ổn định (has_visual_calm):
-                    elif has_visual_calm and not has_visual_weapon and ga_danger_actors == 0:
+                    elif has_visual_calm and not has_visual_weapon:
                         has_w_det = False
                         g_lvl = "AN TOÀN"
-                        ga_threat_score = round(min(2.2, max(0.6, local_orig_score if local_orig_score < 2.8 else 1.4)), 1)
-                    # 1B. Chỉ có đối đầu lời nói (0 danger, >0 warning, không có vung đòn động học):
-                    elif ga_total_actors > 0 and ga_danger_actors == 0 and ga_warn_actors > 0 and not has_visual_weapon and not has_visual_combat:
-                        has_w_det = False
-                        g_lvl = "CẢNH BÁO"
-                        ga_threat_score = round(min(5.8, max(4.5, ga_threat_score if 4.2 <= ga_threat_score <= 6.2 else 5.2)), 1)
-                    # 2. Đang giãn cách / tách nhau ra (has_visual_deescalation):
+                        ga_threat_score = round(min(2.2, max(0.6, local_orig_score if local_orig_score < 2.8 else 1.2)), 1)
                     elif len(timeline_segments) >= 2 and has_visual_deescalation and not has_visual_weapon:
                         has_w_det = False
                         if seg_k_val >= 1.25 or seg_c_val >= 1.50 or local_orig_sev in ("warning", "danger") or "đối đầu" in nar_low:
@@ -4722,68 +4613,67 @@ class VideoAnnotatorEngine:
                             ga_threat_score = round(min(6.0, max(4.5, ga_threat_score if 4.5 <= ga_threat_score <= 6.2 else 5.2)), 1)
                         else:
                             g_lvl = "AN TOÀN"
-                            ga_threat_score = round(min(2.8, max(0.8, local_orig_score)), 1)
-                    # 3. Phát hiện vũ khí / hung khí:
+                            ga_threat_score = round(min(2.6, max(0.8, local_orig_score)), 1)
                     elif has_visual_weapon:
-                        if not w_det or str(w_det).lower() in ["null", "none", "không có", "không", "false"]:
-                            w_det = "Vật cứng / Gậy dài"
+                        if not w_det or str(w_det).lower() in ["null", "none", "không có", "không", "false", "tay không"]:
+                            w_det = "Hung khí cầm tay"
                         has_w_det = True
                         g_lvl = "NGUY HIỂM"
-                        ga_threat_score = round(max(8.5, ga_threat_score), 1)
-                    # 4. Có hành vi tấn công / vung đòn cự ly gần (kể cả khi đối phương lách né được) hoặc giao tranh trực diện:
-                    elif has_visual_combat and (
-                        ga_danger_actors > 0 or
-                        has_active_strike_attempt or
-                        kinematic_strike_verified_over_static_snap or
-                        (seg_k_val >= 1.85 and seg_c_val >= 2.0) or
-                        any(w in nar_clean_for_combat for w in ["bùng nổ", "dữ dội", "đỉnh điểm", "mạnh mẽ", "cao trào", "đấm", "đá", "vật lộn"])
-                    ):
+                        ga_threat_score = round(max(8.6, ga_threat_score), 1)
+                    elif has_visual_combat:
                         g_lvl = "NGUY HIỂM"
-                        ga_threat_score = round(max(8.2, ga_threat_score, local_orig_score), 1)
+                        ga_threat_score = round(max(8.2, ga_threat_score, local_orig_score if local_orig_score >= 8.0 else 8.2), 1)
                     elif not has_visual_combat and not has_visual_weapon:
                         if g_lvl in ("NGUY HIỂM", "DANGER") or ga_threat_score >= 7.5:
-                            if has_pre_conflict_tension or ga_warn_actors > 0:
+                            if has_pre_conflict_tension:
                                 g_lvl = "CẢNH BÁO"
                                 ga_threat_score = round(min(5.8, max(4.5, local_orig_score if 4.5 <= local_orig_score <= 6.0 else 5.2)), 1)
                             else:
                                 g_lvl = "AN TOÀN"
-                                ga_threat_score = round(min(2.2, max(0.8, local_orig_score if local_orig_score < 2.8 else 1.4)), 1)
+                                ga_threat_score = round(min(2.2, max(0.8, local_orig_score if local_orig_score < 2.8 else 1.3)), 1)
 
+                    if verdict_txt:
+                        seg["behavior_verdict"] = verdict_txt
+                    if mechanics_txt:
+                        seg["chronological_mechanics"] = mechanics_txt
+                    if impact_txt:
+                        seg["impact_assessment"] = impact_txt
                     if detailed_nar:
                         seg["scene_summary"] = macro_sum
                         seg["detailed_narrative"] = detailed_nar
                         seg["context_description"] = detailed_nar
                     if ga.get("detailed_action"):
-                        seg["detailed_action"] = ga["detailed_action"]
+                        seg["detailed_action"] = TokenGuard._strip_parens_and_ids(ga["detailed_action"])
                     if ga.get("macro_narrative"):
-                        seg["macro_narrative"] = ga["macro_narrative"]
-                    seg["event_milestone"] = ga.get("detailed_action") or ga.get("macro_narrative") or detailed_nar
-                    if ga.get("focal_actors_desc"):
-                        seg["focal_actors_desc"] = _strip_id_and_parens(ga.get("focal_actors_desc"))
+                        seg["macro_narrative"] = macro_sum
+                    seg["event_milestone"] = seg.get("detailed_action") or macro_sum
                     if ga.get("prediction_next_4s"):
-                        seg["prediction_next_4s"] = ga["prediction_next_4s"]
+                        seg["prediction_next_4s"] = TokenGuard._strip_parens_and_ids(ga["prediction_next_4s"])
                     if ga.get("degraded_action"):
-                        seg["degraded_action"] = ga["degraded_action"]
+                        seg["degraded_action"] = TokenGuard._strip_parens_and_ids(ga["degraded_action"])
                     if ga.get("degraded_narrative"):
-                        seg["degraded_narrative"] = ga["degraded_narrative"]
+                        seg["degraded_narrative"] = TokenGuard._strip_parens_and_ids(ga["degraded_narrative"])
+                    if ga.get("model_tier"):
+                        seg["model_tier"] = ga["model_tier"]
 
                     if has_w_det:
-                        seg["weapon_detected"] = str(w_det)
+                        seg["weapon_detected"] = TokenGuard._strip_parens_and_ids(w_det)
                         seg["severity"] = "danger"
                         seg["danger_score"] = round(min(9.6, max(seg.get("danger_score", 0.0), float(ga_threat_score or 8.8))), 1)
                     else:
                         seg["weapon_detected"] = None
 
-                    # Đồng bộ mức độ nguy hiểm phân đoạn theo thẩm định đa phương thức kết hợp động học
+                    ga_dom_posture = TokenGuard._strip_parens_and_ids(ga.get("dominant_posture") or "")
                     if seg.get("weapon_detected") or g_lvl in ("NGUY HIỂM", "DANGER") or ga_threat_score >= 8.0:
                         seg["severity"] = "danger"
                         base_d = max(8.0, local_orig_score) if local_orig_score >= 7.5 else 8.2
-                        blended_d = 0.60 * base_d + 0.40 * min(9.8, max(8.0, ga_threat_score))
+                        blended_d = 0.55 * base_d + 0.45 * min(9.8, max(8.0, ga_threat_score))
                         seg["danger_score"] = round(min(9.6, max(8.0, blended_d)), 1)
                         tb = seg.get("telemetry_breakdown")
                         if tb:
-                            tb["dominant_posture"] = "Xô xát / Ra đòn"
-                            tb["posture_state"] = "Xô xát / Ra đòn"
+                            post_d = ga_dom_posture if (ga_dom_posture and not any(w in ga_dom_posture.lower() for w in ["ổn định", "bình thường", "thư giãn"])) else ("Ngã sụp trên mặt sàn" if has_visual_fall else "Áp sát vung đòn đối kháng")
+                            tb["dominant_posture"] = post_d
+                            tb["posture_state"] = post_d
                             tb["calculated_score"] = seg["danger_score"]
                     elif g_lvl in ("CẢNH BÁO", "WARNING") or (4.0 <= ga_threat_score < 8.0):
                         seg["severity"] = "warning"
@@ -4792,28 +4682,23 @@ class VideoAnnotatorEngine:
                         orig_s_data["optical_scuffle_detected"] = False
                         tb = seg.get("telemetry_breakdown")
                         if tb:
-                            post_lbl = "Đối diện / Căng thẳng lời nói" if has_explicit_no_contact else "Áp sát / Căng thẳng"
+                            post_lbl = ga_dom_posture if (ga_dom_posture and not any(w in ga_dom_posture.lower() for w in ["đấm", "đá", "ẩu đả", "vật lộn"])) else ("Đứng đối diện căng thẳng" if has_explicit_no_contact else "Áp sát thủ thế")
                             tb["dominant_posture"] = post_lbl
                             tb["posture_state"] = post_lbl
                             tb["max_velocity"] = min(int(tb.get("max_velocity", 0)), 210)
                             tb["min_distance"] = max(int(tb.get("min_distance", 110)), 90)
                             tb["calculated_score"] = seg["danger_score"]
-                        pred_cur = str(seg.get("prediction_next_4s") or "").lower()
-                        if not ga.get("prediction_next_4s") or any(w in pred_cur for w in ["xô xát trực tiếp nếu không can thiệp", "kích hoạt cảnh báo an ninh"]):
-                            seg["prediction_next_4s"] = "Theo dõi sát khoảng cách tiếp xúc và cử chỉ đối thoại giữa các đối tượng."
-                    elif g_lvl in ("AN TOÀN", "SAFE") or ga_threat_score < 4.0:
+                    else:
                         seg["severity"] = "safe"
                         g_sc = ga_threat_score if ga_threat_score > 0 else 1.2
                         seg["danger_score"] = round(max(0.6, min(2.4, g_sc)), 1)
                         orig_s_data["optical_scuffle_detected"] = False
                         orig_s_data["peak_optical_threat"] = seg["danger_score"]
-                        pred_cur = str(seg.get("prediction_next_4s") or "").lower()
-                        if any(w in pred_cur for w in ["xô xát", "bùng phát", "tấn công", "nguy cơ xung đột", "can thiệp", "cảnh báo an ninh"]):
-                            seg["prediction_next_4s"] = "Duy trì trạng thái không gian ổn định, tiếp tục quan sát tự nhiên."
                         tb = seg.get("telemetry_breakdown")
                         if tb:
-                            tb["dominant_posture"] = "Sinh hoạt bình thường"
-                            tb["posture_state"] = "Sinh hoạt bình thường"
+                            post_s = ga_dom_posture if (ga_dom_posture and not any(w in ga_dom_posture.lower() for w in ["xô xát", "ra đòn", "tấn công", "giằng co", "căng thẳng", "ẩu đả"])) else "Tư thế sinh hoạt ổn định"
+                            tb["dominant_posture"] = post_s
+                            tb["posture_state"] = post_s
                             tb["interaction_score"] = round(min(float(tb.get("interaction_score", 0.0)), 0.4), 2)
                             tb["kinetic_spike"] = round(min(float(tb.get("kinetic_spike", 0.0)), 1.0), 2)
                             tb["max_velocity"] = min(int(tb.get("max_velocity", 0)), 105)
@@ -4821,242 +4706,25 @@ class VideoAnnotatorEngine:
                             tb["proximity_dist"] = "> 1.5 m"
                             tb["calculated_score"] = seg["danger_score"]
 
-                    # Ghép 1-1 danh sách ga["segment_actors"] vào seg["entities"] theo Mỏ neo Vị trí Không gian -> Mức độ -> Thứ tự
-                    used_sa_indices = set()
-                    real_seg_ents = [e for e in seg.get("entities", []) if e.get("id") != "KHÔNG GIAN"]
-                    for ent_idx_e, ent in enumerate(real_seg_ents):
-                        c_id = ent.get("canonical_id")
-                        ent_sp_key = _norm_spatial_key(ent.get("distinctive_anchor"))
-                        sa_match = None
-                        matched_sa_idx = None
+                    # Đồng bộ ngược lại bản ghi ga đã hiệu chỉnh để synthesize_report_from_segments nhất quán 100%
+                    ga["threat_level"] = "NGUY HIỂM" if seg["severity"] == "danger" else ("CẢNH BÁO" if seg["severity"] == "warning" else "AN TOÀN")
+                    ga["threat_score"] = seg["danger_score"]
+                    ga["weapon_detected"] = seg.get("weapon_detected")
+                    ga["dominant_posture"] = seg.get("telemetry_breakdown", {}).get("dominant_posture", ga_dom_posture)
 
-                        # Ưu tiên 1: Khớp vị trí không gian (Bên trái / Bên phải / Trung tâm / Phía trước / Phía sau)
-                        if ent_sp_key:
-                            for idx_sa, sa_cand in enumerate(ga_seg_actors_raw):
-                                if idx_sa in used_sa_indices:
-                                    continue
-                                cand_sp_txt = (
-                                    sa_cand.get("spatial_anchor") or
-                                    sa_cand.get("distinctive_anchor") or
-                                    sa_cand.get("position") or
-                                    sa_cand.get("tag_id") or
-                                    ""
-                                )
-                                if _norm_spatial_key(cand_sp_txt) == ent_sp_key:
-                                    sa_match = sa_cand
-                                    matched_sa_idx = idx_sa
-                                    break
+            gemini_result = self.token_guard.synthesize_report_from_segments(
+                video_metadata=video_meta,
+                segment_analyses=ordered_seg_results
+            )
 
-                        # Ưu tiên 2: Khớp mức độ hành vi (danger <-> danger, warning <-> warning)
-                        if sa_match is None:
-                            ent_sev_cur = ent.get("severity", "safe")
-                            for idx_sa, sa_cand in enumerate(ga_seg_actors_raw):
-                                if idx_sa in used_sa_indices:
-                                    continue
-                                cand_sev = str(sa_cand.get("severity") or "").strip().lower()
-                                if (ent_sev_cur == "danger" and cand_sev in ("danger", "nguy hiểm")) or (
-                                    ent_sev_cur == "warning" and cand_sev in ("warning", "cảnh báo")
-                                ):
-                                    sa_match = sa_cand
-                                    matched_sa_idx = idx_sa
-                                    break
-
-                        # Ưu tiên 3: Khớp theo chỉ số tuần tự còn trống
-                        if sa_match is None and ent_idx_e < len(ga_seg_actors_raw) and ent_idx_e not in used_sa_indices:
-                            sa_match = ga_seg_actors_raw[ent_idx_e]
-                            matched_sa_idx = ent_idx_e
-
-                        if matched_sa_idx is not None:
-                            used_sa_indices.add(matched_sa_idx)
-
-                        if sa_match:
-                            sa_role = _strip_id_and_parens(sa_match.get("role") or "")
-                            sa_action = _strip_id_and_parens(sa_match.get("action") or "")
-                            sa_posture = _strip_id_and_parens(sa_match.get("posture") or "")
-                            sa_sev = str(sa_match.get("severity") or "").strip().lower()
-                            sa_sp_clean = _strip_id_and_parens(
-                                stabilizer.sanitize_anchor(
-                                    sa_match.get("spatial_anchor") or sa_match.get("distinctive_anchor") or ""
-                                )
-                            )
-                            if sa_sp_clean and not ent.get("distinctive_anchor"):
-                                ent["distinctive_anchor"] = sa_sp_clean
-                            if len(timeline_segments) > 1 or is_crowd_scene:
-                                for f_kw in stabilizer.FORBIDDEN_UNIFORM_KEYWORDS:
-                                    sa_role = re.sub(re.escape(f_kw), "", sa_role, flags=re.IGNORECASE).strip()
-                            combined_sa_low = f"{sa_role} {sa_action} {sa_posture}".lower()
-                            is_bystander_sa = (
-                                sa_sev in ("safe", "an toàn", "an toan", "bystander") or
-                                (
-                                    any(w in combined_sa_low for w in ["ngoài cuộc", "quan sát", "đứng xem", "ngồi xem", "ngoái nhìn", "theo dõi", "không tham gia", "ngồi tại bàn", "ngồi yên", "đứng nhìn", "bình thường"])
-                                    and not any(w in combined_sa_low for w in ["tấn công", "xô xát", "đánh nhau", "vung đòn", "giằng co", "nạn nhân", "bị đánh", "chủ động đánh", "vung tay đánh"])
-                                )
-                            )
-                            if seg["severity"] == "safe":
-                                ent["severity"] = "safe"
-                                clean_safe_role = re.sub(r'^(?:người\s+ngoài\s+cuộc|ngoài\s+cuộc)\s*[·/\-:]?\s*', '', sa_role, flags=re.IGNORECASE).strip()
-                                if clean_safe_role and not any(w in clean_safe_role.lower() for w in ["tấn công", "gây hấn", "nạn nhân", "xung đột", "ngoài cuộc"]):
-                                    ent["role"] = clean_safe_role
-                                else:
-                                    ent["role"] = "Học sinh / An toàn" if "học sinh" in sa_role.lower() else "Hoạt động bình thường"
-                                if sa_action and not any(w in sa_action.lower() for w in ["tấn công", "xung đột", "vung đòn", "giằng co"]):
-                                    ent["action"] = sa_action
-                                if sa_posture and not any(w in sa_posture.lower() for w in ["tấn công", "xô xát", "vung đòn", "giằng co"]):
-                                    ent["posture"] = sa_posture
-                                ent["_gemini_calibrated"] = True
-                            elif is_bystander_sa and not (kinematic_strike_verified_over_static_snap and ent.get("severity") in ("danger", "warning")):
-                                ent["severity"] = "safe"
-                                if sa_role:
-                                    if any(w in sa_role.lower() for w in ["ngoài cuộc", "quan sát", "can ngăn"]):
-                                        ent["role"] = sa_role
-                                    else:
-                                        ent["role"] = f"Người ngoài cuộc · {sa_role}"
-                                else:
-                                    ent["role"] = "Người ngoài cuộc quan sát"
-                                if sa_action:
-                                    ent["action"] = sa_action
-                                if sa_posture:
-                                    ent["posture"] = sa_posture
-                                ent["_gemini_calibrated"] = True
-                            else:
-                                if seg["severity"] == "warning":
-                                    ent["severity"] = "warning"
-                                    if sa_role and not any(w in sa_role.lower() for w in ["tấn công", "nạn nhân"]):
-                                        ent["role"] = sa_role
-                                    else:
-                                        ent["role"] = "Đối đầu căng thẳng"
-                                else:
-                                    if sa_sev in ("danger", "nguy hiểm", "nguy hiem") or ent.get("severity") == "danger" or any(w in sa_role.lower() for w in ["tấn công", "xung đột", "gây hấn", "chủ động"]):
-                                        ent["severity"] = "danger"
-                                        ent["role"] = sa_role if (sa_role and any(w in sa_role.lower() for w in ["tấn công", "xô xát", "giằng co", "gây hấn"])) else "Chủ động tấn công"
-                                    else:
-                                        ent["severity"] = "warning"
-                                        ent["role"] = sa_role if (sa_role and any(w in sa_role.lower() for w in ["phòng", "né", "chống trả", "đối kháng"])) else "Phòng vệ / Né đòn"
-                                if sa_action:
-                                    if seg["severity"] == "danger" and ent["severity"] == "danger" and any(w in sa_action.lower() for w in ["tiếp cận", "căng thẳng ban đầu"]):
-                                        ent["action"] = "Vung tay ra đòn / Tấn công áp sát"
-                                    else:
-                                        ent["action"] = sa_action if seg["severity"] == "danger" or not any(w in sa_action.lower() for w in ["đấm", "đá", "ẩu đả", "xô xát"]) else "Tiến lại gần / Cử chỉ căng thẳng"
-                                if sa_posture:
-                                    ent["posture"] = sa_posture if seg["severity"] == "danger" or not any(w in sa_posture.lower() for w in ["xô xát", "ra đòn", "vung đòn"]) else "Đứng đối diện căng thẳng"
-                                ent["_gemini_calibrated"] = True
-
-                        if not ent.get("_gemini_calibrated"):
-                            if seg["severity"] == "warning":
-                                if ent.get("severity") == "danger":
-                                    ent["severity"] = "warning"
-                                r_cur = ent.get("role", "")
-                                if any(w in r_cur.lower() for w in ["tấn công", "gây hấn", "nạn nhân", "trực tiếp xung đột", "đối kháng"]):
-                                    ent["role"] = "Đối đầu căng thẳng"
-                                if any(w in ent.get("action", "") for w in ["Xung đột", "Tấn công", "giằng co", "Phòng vệ"]):
-                                    ent["action"] = "Tiến lại gần / Cử chỉ căng thẳng"
-                                if any(w in ent.get("posture", "") for w in ["Xô xát", "Ra đòn", "Vung đòn", "giằng co"]):
-                                    ent["posture"] = "Đứng đối diện căng thẳng"
-                            elif seg["severity"] == "safe":
-                                ent["severity"] = "safe"
-                                r_cur = ent.get("role", "")
-                                if any(w in r_cur.lower() for w in ["tấn công", "gây hấn", "nạn nhân", "phòng", "né", "attacker", "defender", "tham gia", "ngoài cuộc", "đối mặt", "đối đầu", "căng thẳng", "xung đột", "áp sát", "đối kháng"]):
-                                    ent["role"] = "Hoạt động bình thường"
-                                if len(timeline_segments) == 1 and c_id and stabilizer.get_custom_action(c_id):
-                                    ent["action"] = _strip_id_and_parens(stabilizer.get_custom_action(c_id))
-                                elif any(w in ent.get("action", "") for w in ["Xung đột", "Vung tay", "Tấn công", "Phòng vệ", "Chắn đỡ", "giằng co", "căng thẳng", "ngoài cuộc"]):
-                                    ent["action"] = "Hoạt động bình thường"
-                                if len(timeline_segments) == 1 and c_id and stabilizer.get_custom_posture(c_id):
-                                    ent["posture"] = _strip_id_and_parens(stabilizer.get_custom_posture(c_id))
-                                elif any(w in ent.get("posture", "") for w in ["Áp sát", "Vung đòn", "thủ thế", "Né đòn", "giằng co", "Căng thẳng", "xung đột"]):
-                                    ent["posture"] = "Tư thế tự nhiên"
-
-                        ent["role"] = _strip_id_and_parens(ent.get("role")) or "Hoạt động bình thường"
-                        ent["id"] = ent["role"]
-                        ent["distinctive_anchor"] = _strip_id_and_parens(ent.get("distinctive_anchor"))
-
-                    # Bảo đảm phân đoạn NGUY HIỂM luôn có ít nhất 1 chủ thể mang mức danger
-                    if seg["severity"] == "danger" and real_seg_ents and not any(e.get("severity") == "danger" for e in real_seg_ents):
-                        top_e = max(real_seg_ents, key=lambda x: float(x.get("max_k", 0.0)))
-                        top_e["severity"] = "danger"
-                        top_e["role"] = "Chủ động tấn công"
-                        top_e["id"] = "Chủ động tấn công"
-                        top_e["action"] = "Vung tay ra đòn / Tấn công áp sát"
-                        top_e["posture"] = "Vung đòn tốc độ cao ở cự ly gần về phía đối phương"
-
-                    # Đồng bộ hóa trường "Tư thế:" (dominant_posture) hiển thị ở bảng bên ngoài
-                    tb = seg.get("telemetry_breakdown")
-                    if tb:
-                        ga_dom_posture = _strip_id_and_parens(ga.get("dominant_posture") or "")
-                        cal_seat_cnt = sum(1 for e in seg.get("entities", []) if "ngồi" in f"{e.get('action', '')} {e.get('posture', '')}".lower())
-                        cal_stand_cnt = sum(1 for e in seg.get("entities", []) if "đứng" in f"{e.get('action', '')} {e.get('posture', '')}".lower())
-                        if seg["severity"] == "safe":
-                            if ga_dom_posture and not any(w in ga_dom_posture.lower() for w in ["xô xát", "ra đòn", "tấn công", "giằng co", "căng thẳng", "ẩu đả"]):
-                                cal_post_lbl = ga_dom_posture
-                            elif cal_seat_cnt > 0 and cal_stand_cnt > 0:
-                                cal_post_lbl = "Ngồi ổn định & Đứng trao đổi"
-                            elif cal_seat_cnt > 0:
-                                cal_post_lbl = "Ngồi ổn định"
-                            elif cal_stand_cnt > 0:
-                                cal_post_lbl = "Đứng trao đổi / Quan sát"
-                            else:
-                                cal_post_lbl = "Sinh hoạt bình thường"
-                        elif seg["severity"] == "warning":
-                            if ga_dom_posture and not any(w in ga_dom_posture.lower() for w in ["xô xát", "ra đòn", "đấm", "đá", "ẩu đả"]):
-                                cal_post_lbl = ga_dom_posture
-                            elif cal_seat_cnt > 0 and cal_stand_cnt > 0:
-                                cal_post_lbl = "Đứng đối diện & Ngồi quan sát"
-                            else:
-                                cal_post_lbl = "Đứng đối diện căng thẳng"
-                        else:
-                            if ga_dom_posture and any(w in ga_dom_posture.lower() for w in ["xô xát", "ra đòn", "tấn công", "giằng co", "vung", "đánh", "vật lộn"]):
-                                cal_post_lbl = ga_dom_posture
-                            else:
-                                cal_post_lbl = "Xô xát / Ra đòn"
-                        tb["dominant_posture"] = cal_post_lbl
-                        tb["posture_state"] = cal_post_lbl
-
-                elif gemini_result.get("scene_context"):
-                    seg["context_description"] = gemini_result.get("scene_context")
-
-            # Phán quyết toàn cảnh: Nếu Gemini kết luận toàn bộ bối cảnh là AN TOÀN
-            # VÀ không có phân đoạn nào sau hiệu chỉnh còn ở mức CẢNH BÁO / NGUY HIỂM
             has_any_gemini_alert_seg = any(
                 seg.get("severity") in ("danger", "warning") or float(seg.get("danger_score", 0.0)) >= 4.0
                 for seg in timeline_segments
             )
-            verified_combat_seg_count = sum(
-                1 for idx_s, s_d in enumerate(segments_data)
-                if len(s_d.get("persons_history", {})) >= 2
-                and max((p.get("danger_count", 0) for p in s_d.get("persons_history", {}).values()), default=0) >= 7
-                and idx_s < len(timeline_segments)
-                and float(timeline_segments[idx_s].get("telemetry_breakdown", {}).get("kinetic_spike", 0.0)) >= 1.85
-                and float(timeline_segments[idx_s].get("telemetry_breakdown", {}).get("interaction_score", 0.0)) >= 2.1
-            )
             is_global_safe = (
                 (str(gemini_result.get("threat_level", "")).upper() in ("AN TOÀN", "SAFE") or gemini_result.get("is_safe_environment") is True)
                 and not has_any_gemini_alert_seg
-                and not (len(timeline_segments) >= 6 and verified_combat_seg_count >= 2)
             )
-            if is_global_safe:
-                for seg in timeline_segments:
-                    if not seg.get("weapon_detected"):
-                        seg["severity"] = "safe"
-                        seg["danger_score"] = min(float(seg.get("danger_score", 1.0)), 1.5)
-                        tb = seg.get("telemetry_breakdown")
-                        if tb:
-                            if any(w in str(tb.get("dominant_posture", "")).lower() for w in ["xô xát", "ra đòn", "áp sát", "căng thẳng"]):
-                                tb["dominant_posture"] = "Vận động tự nhiên"
-                                tb["posture_state"] = "Vận động tự nhiên"
-                        for ent in seg.get("entities", []):
-                            ent["severity"] = "safe"
-                            if any(w in ent.get("role", "").lower() for w in ["tấn công", "gây hấn", "nạn nhân", "phòng", "né", "attacker", "defender", "tham gia", "ngoài cuộc", "đối kháng"]):
-                                ent["role"] = "Hoạt động bình thường"
-                                ent["id"] = "Hoạt động bình thường"
-                            c_id = ent.get("canonical_id")
-                            if c_id and stabilizer.get_custom_action(c_id):
-                                ent["action"] = stabilizer.get_custom_action(c_id)
-                            elif any(w in ent.get("action", "") for w in ["Xung đột", "Vung tay", "Tấn công", "Phòng vệ"]):
-                                ent["action"] = "Vận động tự nhiên"
-                            if c_id and stabilizer.get_custom_posture(c_id):
-                                ent["posture"] = stabilizer.get_custom_posture(c_id)
-                            elif any(w in ent.get("posture", "") for w in ["Áp sát", "thủ thế", "Né đòn"]):
-                                ent["posture"] = "Tư thế tự nhiên"
 
         # Đồng bộ hóa hai chiều giữa Phân đoạn Timeline và Mảng Heatmap (Bidirectional Heatmap Recalibration)
         # Chạy cho cả trường hợp có hoặc không gọi Gemini để đồ thị Heatmap luôn khớp 100% với Bảng Phân Đoạn
@@ -5071,58 +4739,74 @@ class VideoAnnotatorEngine:
             else:
                 seg["severity"] = "safe"
 
-            # Đảm bảo toàn bộ trường văn bản của phân đoạn luôn đồng bộ 100% với mức độ nguy hiểm đã hiệu chỉnh
+            # Đảm bảo toàn bộ trường văn bản 3 bước của phân đoạn luôn đồng bộ 100% với mức độ nguy hiểm đã hiệu chỉnh
             cur_sum = TokenGuard._clean_human_video_text(seg.get("scene_summary", ""))
+            cur_verdict = TokenGuard._clean_human_video_text(seg.get("behavior_verdict", ""))
+            cur_mech = TokenGuard._clean_human_video_text(seg.get("chronological_mechanics", ""))
+            cur_imp = TokenGuard._clean_human_video_text(seg.get("impact_assessment", ""))
             cur_det = TokenGuard._clean_human_video_text(seg.get("detailed_narrative") or seg.get("context_description", ""))
             cur_pred = TokenGuard._clean_human_video_text(seg.get("prediction_next_4s", ""))
             cur_deg_act = TokenGuard._clean_human_video_text(seg.get("degraded_action", ""))
             cur_deg_nar = TokenGuard._clean_human_video_text(seg.get("degraded_narrative", ""))
             sum_low = cur_sum.lower()
             det_low = cur_det.lower()
+            verdict_low = cur_verdict.lower()
             deg_low = cur_deg_nar.lower()
 
             if seg["severity"] == "danger":
+                if not cur_verdict or any(w in verdict_low for w in ["mức độ an toàn", "không có biểu hiện đối đầu", "chưa xảy ra đòn đánh", "chưa xảy ra va chạm"]):
+                    cur_verdict = "Xác nhận hành vi xung đột thể xác hoặc biến cố mất an toàn cường độ cao ở mức độ Nguy hiểm, đã phát sinh động tác ra đòn hoặc sụp đổ trọng tâm cần can thiệp ngay."
                 if not cur_sum or any(w in sum_low for w in [
                     "ổn định", "hoạt động bình thường", "sinh hoạt bình thường", "không ghi nhận chuyển động bất thường",
                     "không gian yên tĩnh", "chưa xảy ra đánh nhau", "chưa xảy ra va chạm",
                     "bắt đầu tiếp cận", "dấu hiệu căng thẳng ban đầu"
                 ]):
-                    cur_sum = "Các cá nhân áp sát cự ly gần, xuất hiện hành động vung tay ra đòn tốc độ cao và đối kháng trực diện."
+                    cur_sum = "Khoảng cách thu hẹp gấp gáp kèm hành động vung tay chân ra đòn tốc độ cao và đối kháng trực diện."
                 if not cur_det or any(w in det_low for w in [
                     "không có biểu hiện tranh cãi", "hoàn toàn bình thường và yên tĩnh", "hoàn toàn không có dấu hiệu tranh cãi",
                     "chưa xảy ra xô xát", "chưa có va chạm", "bắt đầu tiếp cận và có dấu hiệu căng thẳng"
                 ]):
-                    cur_det = f"{cur_sum} Ngay khi tiếp cận ở cự ly gần, một bên đã chủ động tung đòn vung tay tốc độ cao hướng về đối phương khiến bên còn lại phải co tay che chắn và lách người né đòn."
+                    cur_det = " ".join([p for p in (cur_verdict, cur_mech or cur_sum, cur_imp) if p]).strip()
                 if not cur_pred or any(w in cur_pred.lower() for w in ["hoạt động bình thường", "tương tác an toàn", "không gian ổn định", "theo dõi sát khoảng cách tiếp xúc"]):
-                    cur_pred = "Tình trạng xô xát và ra đòn cự ly gần có nguy cơ leo thang, cần can thiệp kịp thời để tách các bên."
+                    cur_pred = "Tình trạng xô xát và ra đòn cự ly gần có nguy cơ tiếp diễn, cần can thiệp kịp thời để tách rời xung đột."
                 if not cur_deg_act or any(w in cur_deg_act.lower() for w in ["bình thường", "ổn định", "ngồi yên", "thư giãn", "đứng đối mặt"]):
                     cur_deg_act = "Áp sát vung đòn và giằng co"
                 if not cur_deg_nar or any(w in deg_low for w in ["bình thường", "ổn định", "ngồi yên", "nhấc nhẹ tay", "bỏ xuống liền", "thư giãn", "không có va chạm", "không thấy va chạm", "cử chỉ trao đổi căng thẳng"]):
-                    cur_deg_nar = "Các cá nhân tiến sát vào nhau, xuất hiện hành động vung đòn tốc độ cao và đối kháng trực tiếp ở cự ly gần."
+                    cur_deg_nar = "Khoảng cách thu hẹp sát nhau, xuất hiện hành động vung đòn tốc độ cao và đối kháng trực tiếp ở cự ly gần."
             elif seg["severity"] == "warning":
+                if not cur_verdict or any(w in verdict_low for w in ["mức độ an toàn", "hoàn toàn không có biểu hiện", "bạo lực và xô xát thể xác trực diện"]):
+                    cur_verdict = "Ghi nhận trạng thái tiếp cận đối đầu và cử chỉ căng thẳng tiền xung đột ở mức độ Cảnh báo; cự ly đã thu hẹp đáng kể nhưng chưa phát sinh đòn đánh trực tiếp."
                 if not cur_sum or any(w in sum_low for w in ["ổn định", "hoạt động bình thường", "sinh hoạt bình thường", "không gian yên tĩnh", "xảy ra xô xát", "ghi nhận hành vi xô xát"]):
-                    cur_sum = "Hai bên tiến lại gần đứng đối mặt nhau với cử chỉ căng thẳng nhưng chưa tung đòn tấn công."
+                    cur_sum = "Bước chân tiến lại gần đứng đối mặt trực diện với cử chỉ căng thẳng nhưng chưa tung đòn tấn công."
                 if not cur_det or any(w in det_low for w in ["không có biểu hiện tranh cãi", "hoàn toàn bình thường và yên tĩnh", "vung tay tấn công trực diện"]):
-                    cur_det = f"{cur_sum} Các cá nhân giữ khoảng cách gần và có cử chỉ trao đổi gay gắt cần chú ý theo dõi."
+                    cur_det = " ".join([p for p in (cur_verdict, cur_mech or cur_sum, cur_imp) if p]).strip()
                 if not cur_pred or any(w in cur_pred.lower() for w in ["hoạt động bình thường", "tình trạng xô xát có thể tiếp diễn"]):
-                    cur_pred = "Cần chú ý quan sát xem hai bên có tự lùi ra giữ khoảng cách hay tiếp tục căng thẳng."
+                    cur_pred = "Cần chú ý quan sát xem khoảng cách tiếp xúc có giãn ra hay tiếp tục leo thang căng thẳng."
                 if not cur_deg_act or any(w in cur_deg_act.lower() for w in ["bình thường", "ổn định", "ẩu đả", "đánh nhau"]):
                     cur_deg_act = "Đứng đối mặt căng thẳng"
                 if not cur_deg_nar or any(w in deg_low for w in ["sinh hoạt bình thường", "ngồi yên", "ẩu đả", "đánh nhau", "vung tay đánh"]):
-                    cur_deg_nar = "Các cá nhân đứng đối diện nhau ở khoảng cách gần với tư thế và cử chỉ trao đổi căng thẳng."
+                    cur_deg_nar = "Quan sát thấy tư thế đứng đối diện nhau ở khoảng cách gần với cử chỉ trao đổi căng thẳng."
             else:
+                if not cur_verdict or any(w in verdict_low for w in ["nguy hiểm", "xô xát", "bạo lực", "tiền xung đột", "mức độ cảnh báo"]):
+                    cur_verdict = "Xác nhận trạng thái sinh hoạt và vận động tự nhiên ở mức độ An toàn, hoàn toàn không có biểu hiện đối đầu căng thẳng hay va chạm thể xác."
                 if not cur_sum or any(w in sum_low for w in ["cảnh báo", "xô xát", "xung đột", "tấn công", "vung tay đánh", "giằng co", "tình huống căng thẳng", "đứng đối mặt", "tranh cãi"]):
-                    cur_sum = "Mọi người trong khu vực đang sinh hoạt, trao đổi và di chuyển tự nhiên, giữ khoảng cách thoải mái."
+                    cur_sum = "Các cử động tay chân và tư thế diễn ra điều độ, thoải mái, giữ vững khoảng cách sinh hoạt an toàn."
                 if not cur_det or any(w in det_low for w in ["tấn công trực diện", "vung tay đánh", "giằng co", "tư thế cảnh giác", "lời qua tiếng lại"]):
-                    cur_det = "Các cá nhân trong khung hình đang sinh hoạt, trao đổi và đi lại tự nhiên, giữ khoảng cách an toàn."
+                    cur_det = " ".join([p for p in (cur_verdict, cur_mech or cur_sum, cur_imp) if p]).strip()
                 if not cur_pred or any(w in cur_pred.lower() for w in ["xô xát", "can ngăn", "căng thẳng", "cảnh báo"]):
-                    cur_pred = "Mọi người tiếp tục duy trì hoạt động bình thường trong vài giây tiếp theo."
+                    cur_pred = "Nhịp sinh hoạt ổn định và trật tự dự kiến tiếp tục duy trì trong vài giây tiếp theo."
                 if not cur_deg_act or any(w in cur_deg_act.lower() for w in ["xô xát", "xô đẩy", "tấn công", "đánh nhau", "giằng co", "căng thẳng", "đối đầu", "va chạm"]):
                     cur_deg_act = "Sinh hoạt và trao đổi tự nhiên"
                 if not cur_deg_nar or any(w in deg_low for w in ["xô xát", "xô đẩy", "tấn công", "đánh nhau", "giằng co", "căng thẳng", "đối đầu", "va chạm"]):
-                    cur_deg_nar = "Mọi người trong khu vực giữ vị trí ổn định, sinh hoạt và trao đổi tự nhiên."
+                    cur_deg_nar = "Tư thế cơ thể và vị trí trong không gian giữ ổn định, sinh hoạt và trao đổi tự nhiên."
 
+            seg["behavior_verdict"] = cur_verdict
+            if cur_mech:
+                seg["chronological_mechanics"] = cur_mech
+            if cur_imp:
+                seg["impact_assessment"] = cur_imp
             seg["scene_summary"] = cur_sum
+            seg["macro_narrative"] = cur_sum
             seg["detailed_narrative"] = cur_det
             seg["context_description"] = cur_det
             seg["prediction_next_4s"] = cur_pred
@@ -5228,7 +4912,7 @@ class VideoAnnotatorEngine:
         warn_pct = round((warn_cnt / total_risk_slots) * 100.0, 1)
         danger_pct = round((danger_cnt / total_risk_slots) * 100.0, 1)
 
-        # Hiệu chỉnh Thống kê Tư thế & Thời gian Ngồi từ kết quả Gemini Vision (tránh phụ thuộc 100% vào YOLO)
+        # Hiệu chỉnh Thống kê Tư thế & Thời gian Ngồi từ kết quả phân tích hành vi từng phân đoạn
         gem_upright_w = 0.0
         gem_bent_w = 0.0
         gem_slouch_w = 0.0
@@ -5236,20 +4920,15 @@ class VideoAnnotatorEngine:
         cur_seat_streak_sec = 0.0
         for seg in timeline_segments:
             seg_dur = max(0.5, float(seg.get("end_sec", 0.0)) - float(seg.get("start_sec", 0.0)))
-            seg_has_seated = False
-            for ent in seg.get("entities", []):
-                if ent.get("id") == "KHÔNG GIAN":
-                    continue
-                p_txt = f"{ent.get('action', '')} {ent.get('posture', '')}".lower()
-                if any(w in p_txt for w in ["ngã", "sụp đổ", "nằm", "gục", "vật lộn"]):
-                    gem_slouch_w += seg_dur
-                elif any(w in p_txt for w in ["cúi", "gập", "né", "chắn đỡ", "thủ thế", "giằng co", "xô xát"]):
-                    gem_bent_w += seg_dur
-                else:
-                    gem_upright_w += seg_dur
-                if "ngồi" in p_txt:
-                    seg_has_seated = True
-            if seg_has_seated:
+            tb_p = (seg.get("telemetry_breakdown") or {}).get("dominant_posture", "")
+            p_txt = f"{tb_p} {seg.get('detailed_action', '')} {seg.get('chronological_mechanics', '')}".lower()
+            if any(w in p_txt for w in ["ngã", "sụp đổ", "nằm", "gục", "bất tỉnh", "vật lộn"]):
+                gem_slouch_w += seg_dur
+            elif any(w in p_txt for w in ["cúi", "gập", "né", "chắn đỡ", "thủ thế", "giằng co", "xô xát"]):
+                gem_bent_w += seg_dur
+            else:
+                gem_upright_w += seg_dur
+            if "ngồi" in p_txt:
                 cur_seat_streak_sec += seg_dur
                 if cur_seat_streak_sec > gem_max_seat_streak_sec:
                     gem_max_seat_streak_sec = cur_seat_streak_sec
@@ -5331,106 +5010,15 @@ class VideoAnnotatorEngine:
             "ergonomic_advice": ergo_advice
         }
 
-        # Tạo dữ liệu Băng chuyền hành vi đa thực thể (Multi-Track Actor Timeline)
+        # Loại bỏ hoàn toàn theo dõi danh tính nhân vật / ai đánh ai theo kiến trúc tập trung 100% vào cơ chế hành vi
         actor_timeline_tracks = []
-        for c_id in dominant_c_ids:
-            tracks_for_id = []
-            for s_idx, s_data in enumerate(segments_data):
-                t_info = s_data["persons_history"].get(c_id)
-                s_start = round(s_data["start_sec"] - start_time, 1)
-                s_end = round(s_data["end_sec"] - start_time, 1)
-                if not t_info or len(t_info.get("actions", [])) == 0:
-                    continue
-                actions = t_info["actions"]
-                dom_act = max(set(actions), key=actions.count)
-                if t_info.get("danger_count", 0) >= 8:
-                    sev = "danger"
-                    act_label = "Vung đòn / Tấn công"
-                elif t_info.get("defender_count", 0) >= 8:
-                    sev = "warning"
-                    act_label = "Phòng vệ / Chắn đỡ"
-                elif "Té ngã" in dom_act:
-                    sev = "danger"
-                    act_label = "Té ngã"
-                else:
-                    sev = "safe"
-                    act_label = "Đang đứng / Quan sát"
-
-                tracks_for_id.append({
-                    "start_sec": s_start,
-                    "end_sec": s_end,
-                    "state": sev,
-                    "action": act_label
-                })
-
-            total_dang = sum(s["persons_history"].get(c_id, {}).get("danger_count", 0) for s in segments_data)
-            total_def = sum(s["persons_history"].get(c_id, {}).get("defender_count", 0) for s in segments_data)
-            if total_dang >= 12:
-                role_title = "Chủ động tấn công"
-            elif total_def >= 10:
-                role_title = "Phòng vệ / Né đòn"
-            else:
-                role_title = "Hoạt động bình thường"
-
-            trk_meta = stabilizer.active_tracks.get(c_id, {})
-            pos_meta = stabilizer.compute_spatial_anchor(
-                (
-                    int(trk_meta.get("cx", orig_w / 2.0) - 30),
-                    int(trk_meta.get("cy", orig_h / 2.0) - 60),
-                    int(trk_meta.get("cx", orig_w / 2.0) + 30),
-                    int(trk_meta.get("cy", orig_h / 2.0) + 60),
-                ),
-                orig_w,
-                orig_h,
-            ) if trk_meta else ""
-            track_label = f"{role_title} · {pos_meta}" if pos_meta else role_title
-
-            actor_timeline_tracks.append({
-                "canonical_id": c_id,
-                "label": track_label,
-                "role": role_title,
-                "intervals": tracks_for_id
-            })
+        all_detected_entities = []
 
         if gemini_result:
+            gemini_result["detected_actors"] = []
             gemini_result["is_crowd_scene"] = is_crowd_scene
             gemini_result["actual_person_count"] = actual_person_count
             gemini_result["peak_concurrent_persons"] = peak_concurrent_persons
-
-        # Đồng bộ danh sách chủ thể tổng quan (all_detected_entities) theo đúng vai trò thực tế & giới hạn actual_person_count
-        max_ent_summary = 4 if is_crowd_scene else (min(4, max(1, actual_person_count)) if actual_person_count > 0 else 4)
-        synced_entities = []
-        gem_actors_final = (gemini_result.get("detected_actors") or []) if isinstance(gemini_result, dict) else []
-        if gem_actors_final:
-            for act_f in gem_actors_final[:max_ent_summary]:
-                r_f = str(act_f.get("role") or act_f.get("actor_label") or "Hoạt động bình thường").strip()
-                a_f = str(act_f.get("distinctive_anchor") or "").strip(" []()")
-                lbl_f = f"{r_f} · {a_f}" if (a_f and a_f.lower() not in r_f.lower()) else r_f
-                if lbl_f and lbl_f not in synced_entities:
-                    synced_entities.append(lbl_f)
-        if not synced_entities:
-            ranked_seg_ents = []
-            for seg_f in timeline_segments:
-                for ent_f in (seg_f.get("entities") or []):
-                    if ent_f.get("id") == "KHÔNG GIAN":
-                        continue
-                    sev_w = 2 if ent_f.get("severity") == "danger" else (1 if ent_f.get("severity") == "warning" else 0)
-                    ranked_seg_ents.append((sev_w, float(ent_f.get("max_k", 0.0)), ent_f))
-            ranked_seg_ents.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            used_ancs = set()
-            for _, _, ent_f in ranked_seg_ents:
-                r_f = str(ent_f.get("role") or "Hoạt động bình thường").strip()
-                a_f = str(ent_f.get("distinctive_anchor") or "").strip(" []()")
-                key_f = a_f or r_f
-                if key_f in used_ancs and len(ranked_seg_ents) > 1:
-                    continue
-                used_ancs.add(key_f)
-                lbl_f = f"{r_f} · {a_f}" if (a_f and a_f.lower() not in r_f.lower()) else r_f
-                synced_entities.append(lbl_f)
-                if len(synced_entities) >= max_ent_summary:
-                    break
-        if synced_entities:
-            all_detected_entities = synced_entities[:max_ent_summary]
 
         raw_buf_stats = raw_buffer.get_stats(orig_w, orig_h)
         writer_buf_stats = writer_buffer.get_stats(orig_w, orig_h)

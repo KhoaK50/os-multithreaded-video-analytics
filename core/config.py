@@ -40,9 +40,9 @@ def sanitize_gemini_model(model_name: Optional[str], default: str) -> str:
     m = model_name.strip()
     m_lower = m.lower()
     if "2.0-flash" in m_lower or "2.5-flash" in m_lower:
-        return "gemini-3.8-flash"
+        return "gemini-3.5-flash-lite"
     elif "1.5-flash" in m_lower:
-        return "gemini-3.5-flash"
+        return "gemini-3.1-flash-lite"
     return m
 
 
@@ -118,15 +118,15 @@ class SystemConfig:
     SIDEBAR_WIDTH: int = 380
 
     # --- Cloud LLM Hierarchical Tiers & Rate Limiting (R1 Specification) ---
-    GEMINI_TIER1_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_TIER1_MODEL"), "gemini-3.8-flash"))
-    GEMINI_TIER2_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_TIER2_MODEL"), "gemini-3.5-flash"))
-    GEMINI_TIER3_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_TIER3_MODEL"), "gemini-3.5-flash-lite"))
+    GEMINI_TIER1_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_TIER1_MODEL"), "gemini-3.5-flash-lite"))
+    GEMINI_TIER2_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_TIER2_MODEL"), "gemini-3.1-flash-lite"))
+    GEMINI_TIER3_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_TIER3_MODEL"), "gemini-3.1-flash-lite"))
     GEMINI_COOLDOWN_SECONDS: float = field(default_factory=lambda: float(os.getenv("GEMINI_COOLDOWN_SECONDS", "60.0")))
     GEMINI_API_KEYS: List[str] = field(default_factory=parse_gemini_api_keys)
     GEMINI_API_KEY: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", ""))
 
     # Tương thích ngược với mã nguồn cũ
-    GEMINI_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_MODEL"), "gemini-3.5-flash"))
+    GEMINI_MODEL: str = field(default_factory=lambda: sanitize_gemini_model(os.getenv("GEMINI_MODEL"), "gemini-3.5-flash-lite"))
     GEMINI_INTERVAL_SECONDS: float = field(default_factory=lambda: float(os.getenv("GEMINI_INTERVAL_SECONDS", "4.2")))
     API_PACE_SECONDS: float = 4.2  # Nhịp độ khống chế >= 4.2s giữa Live Camera và Video Upload (< 15 RPM)
 

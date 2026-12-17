@@ -40,11 +40,11 @@ class GeminiVideoAnalyzer:
         self.api_key = api_key or getattr(CONFIG, "GEMINI_API_KEY", os.getenv("GEMINI_API_KEY", ""))
         self.orchestrator = orchestrator
         if self.orchestrator:
-            self.tier1_model = model_name or getattr(self.orchestrator, "tier1_model", None) or getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.8-flash")
-            self.tier2_model = getattr(self.orchestrator, "tier2_model", None) or getattr(CONFIG, "GEMINI_TIER2_MODEL", "gemini-3.5-flash")
+            self.tier1_model = model_name or getattr(self.orchestrator, "tier1_model", None) or getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.5-flash-lite")
+            self.tier2_model = getattr(self.orchestrator, "tier2_model", None) or getattr(CONFIG, "GEMINI_TIER2_MODEL", "gemini-3.1-flash-lite")
         else:
-            self.tier1_model = model_name or getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.8-flash")
-            self.tier2_model = getattr(CONFIG, "GEMINI_TIER2_MODEL", "gemini-3.5-flash")
+            self.tier1_model = model_name or getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.5-flash-lite")
+            self.tier2_model = getattr(CONFIG, "GEMINI_TIER2_MODEL", "gemini-3.1-flash-lite")
         self.model_name = self.tier1_model  # Giữ thuộc tính để tương thích ngược
         self.client: Optional[genai.Client] = None
 

@@ -215,21 +215,33 @@ class OpticalMotionEngine:
             res_dup["is_duplicate_frame"] = True
             return res_dup
 
-        # Phát hiện chuyển cảnh đột ngột thực sự (Hard Camera Cut / Shot Boundary) trong video cắt ghép,
+        # Phát hiện chuyển cảnh đột ngột thực sự (Hard Camera Cut / Shot Boundary) trong video cắt ghép
+        # kể cả khi chuyển góc máy cận cảnh <-> toàn cảnh trong cùng một căn phòng (cùng màu tường),
         # đồng thời miễn nhiễm với rung lắc / lia máy quay cầm tay (Handheld Camera Shake / Whip-Pan):
         pct_large_diff = float(np.mean(luma_diff > 42.0))
-        pct_med_diff = float(np.mean(luma_diff > 22.0))
+        pct_med_diff = float(np.mean(luma_diff > 20.0))
         is_hard_cut = False
-        if mean_luma_diff > 18.5 or pct_large_diff > 0.25 or pct_med_diff > 0.44:
+        aligned_grid_corr = 1.0
+        am_eff = mean_luma_diff
+        if mean_luma_diff > 16.5 or pct_large_diff > 0.22 or pct_med_diff > 0.40:
             med_recent = float(np.median(self.recent_luma_diffs[-8:])) if len(self.recent_luma_diffs) >= 3 else 6.0
             pct_stationary = float(np.mean(luma_diff < 6.0))
             h1 = cv2.calcHist([self.prev_gray], [0], None, [32], [0, 256])
             h2 = cv2.calcHist([small_gray], [0], None, [32], [0, 256])
             hist_corr = float(cv2.compareHist(h1, h2, cv2.HISTCMP_CORREL))
 
+            # Tương quan cấu trúc không gian trên lưới 8x8 để bắt cắt cảnh đổi góc quay trong cùng phòng
+            g_grid_raw = cv2.resize(small_gray, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32).flatten()
+            p_grid_raw = cv2.resize(self.prev_gray, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32).flatten()
+            if float(np.std(g_grid_raw)) > 1.0 and float(np.std(p_grid_raw)) > 1.0:
+                raw_grid_corr = float(np.corrcoef(p_grid_raw, g_grid_raw)[0, 1])
+            else:
+                raw_grid_corr = 1.0
+            aligned_grid_corr = raw_grid_corr
+
             if (
-                (mean_luma_diff > max(19.5, med_recent * 2.55) or (mean_luma_diff > 58.0 and hist_corr < 0.35))
-                and pct_stationary < 0.24
+                (mean_luma_diff > max(17.5, med_recent * 2.35) or (mean_luma_diff > 45.0 and raw_grid_corr < 0.72))
+                and pct_stationary < 0.38
             ):
                 # Khử dịch chuyển tịnh tiến 2D của máy quay bằng tương quan pha (Phase Correlation)
                 cw = max(32, self.target_w // 4)
@@ -247,14 +259,17 @@ class OpticalMotionEngine:
                     x1_g, x2_g = x1_p + dx, x2_p + dx
                     y1_g, y2_g = y1_p + dy, y2_p + dy
                     if (x2_p - x1_p) >= 32 and (y2_p - y1_p) >= 18:
-                        ald = np.abs(
-                            small_gray[y1_g:y2_g, x1_g:x2_g].astype(np.float32)
-                            - self.prev_gray[y1_p:y2_p, x1_p:x2_p].astype(np.float32)
-                        )
+                        patch_g = small_gray[y1_g:y2_g, x1_g:x2_g]
+                        patch_p = self.prev_gray[y1_p:y2_p, x1_p:x2_p]
+                        ald = np.abs(patch_g.astype(np.float32) - patch_p.astype(np.float32))
                         am_eff = min(mean_luma_diff, float(np.mean(ald)))
-                        apm_eff = min(pct_med_diff, float(np.mean(ald > 22.0)))
+                        apm_eff = min(pct_med_diff, float(np.mean(ald > 20.0)))
+                        pg_8 = cv2.resize(patch_g, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32).flatten()
+                        pp_8 = cv2.resize(patch_p, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32).flatten()
+                        if float(np.std(pg_8)) > 1.0 and float(np.std(pp_8)) > 1.0:
+                            aligned_grid_corr = max(raw_grid_corr, float(np.corrcoef(pp_8, pg_8)[0, 1]))
 
-                if am_eff > 19.0 and (hist_corr < 0.84 or apm_eff > 0.45 or am_eff > 36.0):
+                if am_eff > 17.5 and (hist_corr < 0.84 or aligned_grid_corr < 0.75 or apm_eff > 0.45 or am_eff > 34.0):
                     is_hard_cut = True
 
         if is_hard_cut:
@@ -267,6 +282,8 @@ class OpticalMotionEngine:
             self.recent_luma_diffs.clear()
             res_cut = self._empty_result()
             res_cut["is_scene_cut"] = True
+            res_cut["grid_corr"] = round(aligned_grid_corr, 3)
+            res_cut["cut_luma_diff"] = round(am_eff, 1)
             return res_cut
 
         self.recent_luma_diffs.append(mean_luma_diff)

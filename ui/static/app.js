@@ -114,6 +114,126 @@ let activeFocusSegment = null;
 let isLoopingSegment = false;
 let activeEntityFilter = 'all';
 let currentResultDuration = 30.0;
+let lastRenderedPartialSegCount = 0;
+
+// Excel-Style Freeze Pane State & IntersectionObservers (Live Camera & Import Video)
+const freezePaneState = {
+    live: typeof window !== "undefined" ? window.innerWidth >= 768 : true,
+    video: typeof window !== "undefined" ? window.innerWidth >= 768 : true
+};
+const freezePaneObservers = {
+    live: null,
+    video: null
+};
+let cachedStickyHeaderOffset = 62;
+
+function syncStickyHeaderOffset() {
+    const headerEl = document.querySelector(".app-header");
+    const measured = (headerEl && headerEl.offsetHeight > 20) ? Math.round(headerEl.offsetHeight) : 62;
+    cachedStickyHeaderOffset = measured;
+    document.documentElement.style.setProperty("--app-header-offset", `${measured}px`);
+    return measured;
+}
+
+function getFreezeElements(mode) {
+    if (mode === "live") {
+        return {
+            dock: document.getElementById("live-freeze-dock"),
+            sentinel: document.getElementById("live-freeze-sentinel"),
+            btn: document.getElementById("btn-toggle-live-freeze"),
+            label: document.getElementById("live-freeze-btn-label")
+        };
+    }
+    return {
+        dock: document.getElementById("video-freeze-dock"),
+        sentinel: document.getElementById("video-freeze-sentinel"),
+        btn: document.getElementById("btn-toggle-video-freeze"),
+        label: document.getElementById("video-freeze-btn-label")
+    };
+}
+
+function applyFreezePaneUI(mode) {
+    const enabled = Boolean(freezePaneState[mode]);
+    const els = getFreezeElements(mode);
+    if (els.btn) {
+        els.btn.classList.toggle("active-freeze", enabled);
+    }
+    if (els.label) {
+        els.label.textContent = enabled ? "Đang ghim khung hình" : "Ghim khung hình";
+    }
+    if (!els.dock) return;
+
+    els.dock.classList.toggle("freeze-enabled", enabled);
+    if (!enabled) {
+        els.dock.classList.remove("is-frozen-docked");
+        return;
+    }
+
+    if (els.sentinel && !els.dock.closest(".hidden")) {
+        const rect = els.sentinel.getBoundingClientRect();
+        const isPastSentinel = rect.top < (cachedStickyHeaderOffset + 2);
+        els.dock.classList.toggle("is-frozen-docked", isPastSentinel);
+    }
+}
+
+function bindFreezeSentinelObserver(mode) {
+    const els = getFreezeElements(mode);
+    if (freezePaneObservers[mode]) {
+        freezePaneObservers[mode].disconnect();
+        freezePaneObservers[mode] = null;
+    }
+    if (!els.sentinel || !els.dock || typeof IntersectionObserver === "undefined") return;
+
+    const topMargin = -Math.max(0, cachedStickyHeaderOffset + 1);
+    const observer = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+            if (!freezePaneState[mode] || !els.dock || els.dock.closest(".hidden")) {
+                if (els.dock) els.dock.classList.remove("is-frozen-docked");
+                return;
+            }
+            const scrolledPastTop = !entry.isIntersecting && entry.boundingClientRect.top < (cachedStickyHeaderOffset + 4);
+            els.dock.classList.toggle("is-frozen-docked", scrolledPastTop);
+        });
+    }, {
+        root: null,
+        rootMargin: `${topMargin}px 0px 0px 0px`,
+        threshold: 0
+    });
+    observer.observe(els.sentinel);
+    freezePaneObservers[mode] = observer;
+}
+
+function initFreezePanes() {
+    syncStickyHeaderOffset();
+    bindFreezeSentinelObserver("live");
+    bindFreezeSentinelObserver("video");
+    applyFreezePaneUI("live");
+    applyFreezePaneUI("video");
+
+    let resizeTimer = null;
+    window.addEventListener("resize", () => {
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+            const prevOffset = cachedStickyHeaderOffset;
+            const nextOffset = syncStickyHeaderOffset();
+            if (Math.abs(nextOffset - prevOffset) >= 2) {
+                bindFreezeSentinelObserver("live");
+                bindFreezeSentinelObserver("video");
+            }
+            applyFreezePaneUI("live");
+            applyFreezePaneUI("video");
+        }, 120);
+    }, { passive: true });
+}
+
+function toggleFreezePane(mode) {
+    if (mode !== "live" && mode !== "video") return;
+    freezePaneState[mode] = !freezePaneState[mode];
+    applyFreezePaneUI(mode);
+    if (mode === "video" && freezePaneState.video) {
+        hideScrollBackAssistant();
+    }
+}
 
 // Helper an toàn: cập nhật textContent mà không bao giờ quăng lỗi null
 function safeSetText(id, text) {
@@ -129,6 +249,11 @@ document.addEventListener("DOMContentLoaded", () => {
         initTheme();
     } catch (e) {
         console.error("Lỗi initTheme:", e);
+    }
+    try {
+        initFreezePanes();
+    } catch (e) {
+        console.error("Lỗi initFreezePanes:", e);
     }
     try {
         initTelemetry();
@@ -168,11 +293,13 @@ function switchTab(tab) {
         if (livePane) livePane.classList.add("active");
         fetchTelemetry();
         fetchCameraLogs();
+        requestAnimationFrame(() => applyFreezePaneUI("live"));
     } else {
         const vidBtn = document.getElementById("tab-video-btn");
         const vidPane = document.getElementById("tab-video");
         if (vidBtn) vidBtn.classList.add("active");
         if (vidPane) vidPane.classList.add("active");
+        requestAnimationFrame(() => applyFreezePaneUI("video"));
     }
 }
 
@@ -793,16 +920,20 @@ function formatSegmentLabel(rawId, idx = 0) {
     return s.replace(/^#?SEG-?/i, "Phân đoạn ");
 }
 
+window.__liveTierModels = {
+    tier_1: "gemini-3.5-flash-lite",
+    tier_2: "gemini-3.1-flash-lite"
+};
+
 function getModelTierBadge(tierKey) {
-    const key = (tierKey || "").toLowerCase();
-    if (key.includes("tier_1") || key.includes("3.8") || key.includes("2.5") || key.includes("2.0")) {
-        return `<span class="badge badge-safe mono" style="font-size: 11px; padding: 2px 7px; white-space: nowrap;">Mô hình 1 (Chính)</span>`;
-    } else if (key.includes("tier_2") || key.includes("3.5") || key.includes("1.5")) {
-        return `<span class="badge badge-warning mono" style="font-size: 11px; padding: 2px 7px; white-space: nowrap;">Mô hình 2 (Dự phòng)</span>`;
-    } else if (key.includes("local") || key.includes("heuristic") || key.includes("tier_3")) {
-        return `<span class="badge badge-outline mono" style="font-size: 11px; padding: 2px 7px; white-space: nowrap;">Mô hình 3 (Nội bộ)</span>`;
+    const norm = normalizeActiveTierKey(tierKey);
+    if (norm === "tier_2") {
+        return `<span class="badge badge-warning mono" style="font-size: 11px; padding: 2px 7px; white-space: nowrap;">Mô hình 2 · Dự phòng</span>`;
     }
-    return `<span class="badge badge-safe mono" style="font-size: 11px; padding: 2px 7px; white-space: nowrap;">Mô hình 1 (Chính)</span>`;
+    if (norm === "tier_3") {
+        return `<span class="badge badge-outline mono" style="font-size: 11px; padding: 2px 7px; white-space: nowrap;">Mô hình 3 · Nội bộ</span>`;
+    }
+    return `<span class="badge badge-safe mono" style="font-size: 11px; padding: 2px 7px; white-space: nowrap;">Mô hình 1 · Chính</span>`;
 }
 
 function renderBehaviorTable(logs) {
@@ -819,7 +950,7 @@ function renderBehaviorTable(logs) {
                     <div class="empty-state-box">
                         <span class="empty-icon"><svg class="ui-icon empty-svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span>
                         <p class="empty-title">Chưa có bản ghi nhận diện tư thế &amp; hành vi</p>
-                        <span class="empty-sub">Khởi động camera hoặc nạp luồng video để hệ thống bắt đầu thu nhận khung hình và phân tích hành vi theo chu kỳ 4 giây.</span>
+                        <span class="empty-sub">Khởi động camera hoặc nạp luồng video để hệ thống bắt đầu thu nhận khung hình và phân tích hành vi theo chu kỳ 6 giây.</span>
                     </div>
                 </td>
             </tr>
@@ -966,14 +1097,15 @@ function exportLogsToCSV() {
 // SNAPSHOT MODAL VIEWER
 // ==============================================================================
 function getModelTierFullLabel(tierKey) {
-    const key = String(tierKey || "").toLowerCase();
-    if (key.includes("tier_2") || key.includes("3.5") || key.includes("1.5")) {
-        return "Mô hình 2 (Dự phòng) — gemini-3-flash-preview";
+    const norm = normalizeActiveTierKey(tierKey);
+    const liveModels = window.__liveTierModels || {};
+    if (norm === "tier_2") {
+        return `Mô hình 2 · Dự phòng — ${liveModels.tier_2 || "gemini-3.1-flash-lite"}`;
     }
-    if (key.includes("local") || key.includes("heuristic") || key.includes("tier_3")) {
-        return "Mô hình 3 (Nội bộ) — YOLOv8-Pose cục bộ";
+    if (norm === "tier_3") {
+        return "Mô hình 3 · Nội bộ — YOLOv8-Pose cục bộ";
     }
-    return "Mô hình 1 (Chính) — gemini-3.1-flash-lite";
+    return `Mô hình 1 · Chính — ${liveModels.tier_1 || "gemini-3.5-flash-lite"}`;
 }
 
 function openSnapshotModal(url, code, action, time, desc, pred, modelTier = "tier_1") {
@@ -1052,115 +1184,55 @@ function openSegmentDetailModal(segId) {
         }
     }
 
-    // 1. Summary
+    // 1. Tiêu đề hành vi ghi nhận
     const numScoreModal = parseFloat(seg.danger_score || 0);
     const isDangerModal = numScoreModal >= 8.0 || seg.severity === "danger";
     const isWarnModal = !isDangerModal && (numScoreModal >= 4.0 || seg.severity === "warning");
     const summaryVal = ensureConsistentSegmentSummary(
-        stripMachineTokens(seg.scene_summary || seg.context_description || "Phân đoạn ghi nhận hoạt động ổn định của mọi người."),
+        stripMachineTokens(seg.macro_narrative || seg.scene_summary || seg.context_description || "Hoạt động sinh hoạt diễn ra tự nhiên trong phân đoạn."),
         isDangerModal,
         isWarnModal
     );
-    safeSetText("seg-modal-summary", summaryVal);
+    const cleanActionHeadline = stripMachineTokens(seg.detailed_action || "").replace(/[\(\)]/g, "").trim();
+    safeSetText("seg-modal-summary", cleanActionHeadline || summaryVal);
 
-    // 2. Entity Detail Cards (Rộng rãi, tập trung vào vị trí trên ảnh chụp và hành vi cốt lõi)
-    const cardsContainer = document.getElementById("seg-modal-entity-matrix");
-    if (cardsContainer) {
-        cardsContainer.innerHTML = "";
-        const resMeta = currentAnalysisResult || {};
-        const geminiMeta = resMeta.gemini_report || {};
-        const isCrowdModal = Boolean(
-            resMeta.is_crowd_scene ||
-            geminiMeta.is_crowd_scene ||
-            (resMeta.actual_person_count > 4) ||
-            (resMeta.peak_concurrent_persons > 4)
-        );
-        const maxModalActors = (!isCrowdModal && resMeta.actual_person_count > 0)
-            ? parseInt(resMeta.actual_person_count, 10)
-            : 4;
-        const entities = (seg.entities || [])
-            .filter(e => e && String(e.id || "") !== "KHÔNG GIAN" && e.raw_id !== "ALL")
-            .slice(0, maxModalActors);
-        if (entities.length === 0) {
-            cardsContainer.innerHTML = `<div class="empty-entity-sub">Không có thông tin chủ thể trong phân đoạn.</div>`;
+    // 2. Đoạn mô tả diễn biến & tương tác bằng văn phong tự nhiên (bỏ hoàn toàn hộp chia 3 bước)
+    const rawNarrative = stripMachineTokens(
+        seg.detailed_narrative ||
+        seg.chronological_mechanics ||
+        seg.context_description ||
+        summaryVal
+    ).replace(/[\(\)]/g, "").trim();
+
+    const contextSection = document.getElementById("seg-modal-context-section");
+    const narrativePara = document.getElementById("seg-modal-narrative");
+    if (narrativePara) {
+        narrativePara.textContent = rawNarrative || summaryVal;
+        narrativePara.classList.remove("hidden");
+    }
+    if (contextSection) {
+        contextSection.classList.remove("hidden");
+    }
+
+    const weaponRow = document.getElementById("seg-modal-weapon-row");
+    const weaponBadgeEl = document.getElementById("seg-modal-weapon-badge");
+    if (weaponRow && weaponBadgeEl) {
+        if (seg.weapon_detected) {
+            weaponBadgeEl.innerHTML = `${ICONS.alertTriangle} Phát hiện hung khí: ${escapeHtml(seg.weapon_detected)}`;
+            weaponRow.classList.remove("hidden");
         } else {
-            entities.forEach((ent, entIdx) => {
-                const effEntSev = seg.severity === "safe"
-                    ? "safe"
-                    : (seg.severity === "warning" && ent.severity === "danger" ? "warning" : (ent.severity || "safe"));
-
-                const resolved = resolveActorRoleAndAnchor(ent, effEntSev, seg.severity, entIdx, entities.length);
-                const roleTitle = resolved.roleText;
-                const anchorText = resolved.anchorText;
-
-                const actionText = stripMachineTokens(ent.action || "Hoạt động bình thường").replace(/[\(\)]/g, '').trim();
-                const postureText = stripMachineTokens(ent.posture || "").replace(/[\(\)]/g, '').trim();
-                const postureCore = postureText.replace(/^(đang|tư\s*thế)\s+/i, '').trim();
-                const isPostureRedundant = !postureCore ||
-                    actionText.toLowerCase().includes(postureText.toLowerCase()) ||
-                    actionText.toLowerCase().includes(postureCore.toLowerCase());
-                const combinedBehavior = (!isPostureRedundant)
-                    ? `${actionText} · ${postureText}`
-                    : actionText;
-
-                let statusBadgeText = "An toàn";
-                let roleClass = "role-safe";
-                if (effEntSev === "danger") {
-                    statusBadgeText = "Nguy hiểm";
-                    roleClass = "role-danger";
-                } else if (effEntSev === "warning") {
-                    statusBadgeText = "Cảnh báo";
-                    roleClass = "role-warn";
-                }
-
-                const entBadgeClass = effEntSev === "danger" ? "tag-danger" : (effEntSev === "warning" ? "tag-warning" : "tag-safe");
-                const cardBorderClass = effEntSev === "danger" ? "edc-card-danger" : (effEntSev === "warning" ? "edc-card-warn" : "edc-card-safe");
-
-                const card = document.createElement("div");
-                card.className = `entity-detail-card ${cardBorderClass}`;
-                card.innerHTML = `
-                    <div class="edc-header">
-                        <div class="edc-identity">
-                            <span class="entity-tag ${entBadgeClass}">${escapeHtml(roleTitle)}</span>
-                            ${anchorText ? `<strong class="edc-actor-title">${escapeHtml(anchorText)}</strong>` : ''}
-                        </div>
-                        <span class="entity-role-badge ${roleClass}">${escapeHtml(statusBadgeText)}</span>
-                    </div>
-                    <div class="edc-body">
-                        <div class="edc-field-row">
-                            <span class="edc-label">Hành vi &amp; tư thế:</span>
-                            <span class="edc-val edc-action-text">${escapeHtml(combinedBehavior)}</span>
-                        </div>
-                    </div>
-                `;
-                cardsContainer.appendChild(card);
-            });
+            weaponBadgeEl.innerHTML = "";
+            weaponRow.classList.add("hidden");
         }
     }
 
-    // 3. Detailed Narrative (Loại bỏ việc lặp lại câu tóm tắt hoặc câu sáo rỗng)
-    let narrativeText = stripMachineTokens(seg.detailed_narrative || seg.context_description || summaryVal);
-    if (narrativeText.length > summaryVal.length && narrativeText.startsWith(summaryVal)) {
-        narrativeText = narrativeText.slice(summaryVal.length).replace(/^[\s.—-]+/, '').trim();
-    }
-    safeSetText("seg-modal-narrative", narrativeText || summaryVal);
-
-    const focalBox = document.getElementById("seg-modal-focal-box");
-    const focalText = document.getElementById("seg-modal-focal-text");
-    if (focalBox && focalText) {
-        if (seg.focal_actors_desc && !narrativeText.includes(seg.focal_actors_desc)) {
-            focalText.textContent = stripMachineTokens(seg.focal_actors_desc);
-            focalBox.classList.remove("hidden");
-        } else {
-            focalBox.classList.add("hidden");
-        }
-    }
-
+    // 3. Dự đoán hành động tiếp theo
     const predBox = document.getElementById("seg-modal-pred-box");
     const predText = document.getElementById("seg-modal-pred-text");
     if (predBox && predText) {
-        if (seg.prediction_next_4s) {
-            predText.textContent = stripMachineTokens(seg.prediction_next_4s);
+        const cleanPred = seg.prediction_next_4s ? stripMachineTokens(seg.prediction_next_4s).replace(/[\(\)]/g, "").trim() : "";
+        if (cleanPred) {
+            predText.textContent = cleanPred;
             predBox.classList.remove("hidden");
         } else {
             predBox.classList.add("hidden");
@@ -2118,6 +2190,14 @@ async function launchProcessing() {
     const clipDur = Math.max(1, endVal - startVal);
     const initEstSec = Math.max(5, Math.round((clipDur * 25) / 42 + 4));
 
+    // Reset incremental segment streaming panel
+    lastRenderedPartialSegCount = 0;
+    const incBox = document.getElementById("proc-incremental-segments");
+    const incList = document.getElementById("proc-segments-live-list");
+    if (incBox) incBox.classList.add("hidden");
+    if (incList) incList.innerHTML = "";
+    safeSetText("proc-seg-stream-count", "Đã xong 0 / 0 phân đoạn");
+
     // Show processing section
     const procSec = document.getElementById("processing-section");
     procSec.classList.remove("hidden");
@@ -2141,6 +2221,15 @@ async function launchProcessing() {
 
     } catch (e) {
         alert("Lỗi khởi chạy xử lý: " + e);
+    }
+}
+
+function renderIncrementalPartialSegments(_partialList, _totalSegments) {
+    // Luồng phân tích từng phân đoạn vẫn chạy song song ngầm dưới nền để đạt 0s chờ ở mốc 95%,
+    // nhưng giữ ẩn khung thẻ tạm lúc đang nạp để giao diện gọn sạch, chỉ hiển thị bảng thành phẩm 5 cột khi hoàn tất.
+    const incBox = document.getElementById("proc-incremental-segments");
+    if (incBox) {
+        incBox.classList.add("hidden");
     }
 }
 
@@ -2232,6 +2321,13 @@ async function pollJobProgress() {
             if (rawPill) rawPill.classList.toggle("buf-active", rawQ > 0);
             if (wrPill) wrPill.classList.toggle("buf-active", writerQ > 0);
 
+            // Stream completed per-segment analyses live while video processing continues
+            const livePartials = Array.isArray(job.partial_segments) && job.partial_segments.length > 0
+                ? job.partial_segments
+                : (Array.isArray(pl.partial_segments) ? pl.partial_segments : []);
+            const liveTotalSegs = job.total_segments || pl.total_segments || 0;
+            renderIncrementalPartialSegments(livePartials, liveTotalSegs);
+
             updateLivePipelineModal({
                 is_completed: false,
                 progress_pct: pct,
@@ -2306,6 +2402,7 @@ async function pollJobProgress() {
 function renderResults(result) {
     const resSec = document.getElementById("results-section");
     resSec.classList.remove("hidden");
+    requestAnimationFrame(() => applyFreezePaneUI("video"));
     resSec.scrollIntoView({ behavior: 'smooth' });
 
     // Store state
@@ -2583,7 +2680,16 @@ function seekBothPlayers(seconds, autoPlay = false, originEl = null, originLabel
         }
     }
     
-    // Cuộn màn hình mượt mà đến trình phát video để người dùng quan sát trực tiếp
+    updateChartPlayhead(seconds, currentResultDuration);
+
+    // Khi đang bật Ghim khung hình, video đã nằm cố định ở đầu trang nên phát trực tiếp mà không giật cuộn trang
+    const videoDock = document.getElementById("video-freeze-dock");
+    const isFrozenActive = Boolean(freezePaneState.video && videoDock && !videoDock.closest(".hidden"));
+    if (isFrozenActive) {
+        hideScrollBackAssistant();
+        return;
+    }
+
     const playerSec = document.getElementById("result-annotated-video") || document.getElementById("result-orig-video");
     if (playerSec) {
         isSmoothScrollingToPlayer = true;
@@ -2592,7 +2698,6 @@ function seekBothPlayers(seconds, autoPlay = false, originEl = null, originLabel
             isSmoothScrollingToPlayer = false;
         }, 1500);
     }
-    updateChartPlayhead(seconds, currentResultDuration);
 
     if (originEl) {
         showScrollBackAssistant(originEl, originLabel);
@@ -2768,18 +2873,6 @@ function renderTimelineSegments() {
         return;
     }
 
-    const resMeta = currentAnalysisResult || {};
-    const geminiMeta = resMeta.gemini_report || {};
-    const isCrowdScene = Boolean(
-        resMeta.is_crowd_scene ||
-        geminiMeta.is_crowd_scene ||
-        (resMeta.actual_person_count > 4) ||
-        (resMeta.peak_concurrent_persons > 4)
-    );
-    const maxSegActors = (!isCrowdScene && resMeta.actual_person_count > 0)
-        ? parseInt(resMeta.actual_person_count, 10)
-        : 4;
-
     let html = "";
     filtered.forEach((seg) => {
         const isFocused = activeFocusSegment && activeFocusSegment.segment_id === seg.segment_id;
@@ -2787,7 +2880,6 @@ function renderTimelineSegments() {
         const numScore = parseFloat(seg.danger_score || 0);
         const isDanger = numScore >= 8.0 || seg.severity === "danger";
         const isWarn = (!isDanger && (numScore >= 4.0 || seg.severity === "warning"));
-        const segSevKey = isDanger ? "danger" : (isWarn ? "warning" : "safe");
         const badgeClass = isDanger ? "badge badge-danger" : (isWarn ? "badge badge-warning" : "badge badge-safe");
         const badgeText = isDanger ? "NGUY HIỂM" : (isWarn ? "CẢNH BÁO" : "AN TOÀN");
 
@@ -2799,77 +2891,34 @@ function renderTimelineSegments() {
             breakdownHtml = `
                 <div class="telemetry-breakdown-box">
                     <div class="tb-item" title="Nhịp độ cử động tay chân trong phân đoạn"><span class="tb-k">Nhịp cử động:</span> <strong class="tb-v">${escapeHtml(humanLabels.speedText)}</strong></div>
-                    <div class="tb-item" title="Khoảng cách đứng giữa các cá nhân"><span class="tb-k">Khoảng cách:</span> <strong class="tb-v">${escapeHtml(humanLabels.distanceText)}</strong></div>
-                    <div class="tb-item" title="Tư thế chủ đạo của phân đoạn"><span class="tb-k">Tư thế:</span> <span class="tb-v">${escapeHtml(humanLabels.postureText)}</span></div>
+                    <div class="tb-item" title="Khoảng cách đứng giữa mọi người"><span class="tb-k">Khoảng cách:</span> <strong class="tb-v">${escapeHtml(humanLabels.distanceText)}</strong></div>
+                    <div class="tb-item" title="Tư thế chính trong phân đoạn"><span class="tb-k">Tư thế:</span> <span class="tb-v">${escapeHtml(humanLabels.postureText)}</span></div>
                 </div>
             `;
         }
 
-        // Cột 2: Tóm tắt ngắn gọn + chip Vai trò · Vị trí không gian (không sử dụng mã ID số cố định)
+        // Cột 2: Tiêu đề hành động + Đoạn văn tường thuật tự nhiên liền mạch (loại bỏ hoàn toàn 3 hộp bước AI-slop)
         const summaryText = ensureConsistentSegmentSummary(
-            stripMachineTokens(seg.scene_summary || seg.context_description || "Khu vực sinh hoạt ổn định, không có xung đột."),
+            stripMachineTokens(seg.macro_narrative || seg.scene_summary || seg.context_description || "Mọi người sinh hoạt bình thường, không có xung đột."),
             isDanger,
             isWarn
         );
-        let rawDetailText = stripMachineTokens(seg.detailed_narrative || seg.context_description || "");
+        const actionHeadline = stripMachineTokens(seg.detailed_action || getSegmentMilestoneTitle(seg) || summaryText).replace(/[\(\)]/g, "").trim();
+        const narrativeProse = stripMachineTokens(
+            seg.detailed_narrative ||
+            seg.chronological_mechanics ||
+            seg.context_description ||
+            summaryText
+        ).replace(/[\(\)]/g, "").trim();
 
-        let actorChipsHtml = "";
-        const entitySentenceParts = [];
-        const visibleEntities = (seg.entities || [])
-            .filter(ent => ent && String(ent.id || "") !== "KHÔNG GIAN" && ent.raw_id !== "ALL")
-            .slice(0, maxSegActors);
-
-        visibleEntities.forEach((ent, eIdx) => {
-            const effEntSev = segSevKey === "safe"
-                ? "safe"
-                : (segSevKey === "warning" && ent.severity === "danger" ? "warning" : (ent.severity || "safe"));
-            const resolved = resolveActorRoleAndAnchor(ent, effEntSev, segSevKey, eIdx, visibleEntities.length);
-            const roleText = resolved.roleText;
-            const anchorText = resolved.anchorText;
-
-            const entAction = stripMachineTokens(ent.action || "").trim();
-            const entPosture = stripMachineTokens(ent.posture || "").trim();
-            const actionDisplay = entAction && entPosture && !entAction.toLowerCase().includes(entPosture.toLowerCase())
-                ? `${entAction} · ${entPosture.toLowerCase()}`
-                : (entAction || entPosture);
-
-            if (actionDisplay) {
-                const subjectDesc = anchorText ? `${roleText} · ${anchorText}` : roleText;
-                entitySentenceParts.push(`${subjectDesc}: ${actionDisplay.toLowerCase()}`);
-            }
-
-            const entBadgeClass = effEntSev === "danger"
-                ? "tag-danger"
-                : (effEntSev === "warning" ? "tag-warning" : "tag-safe");
-
-            actorChipsHtml += `
-                <span class="seg-actor-chip ${entBadgeClass}" title="${escapeHtml(actionDisplay || roleText)}">
-                    <span class="seg-chip-id">${escapeHtml(roleText)}</span>
-                    ${anchorText ? `<span class="seg-chip-name">${escapeHtml(anchorText)}</span>` : ''}
-                </span>
-            `;
-        });
-
-        // Loại bỏ việc lặp lại câu tóm tắt trong đoạn chi tiết của Modal
-        if (rawDetailText.length > summaryText.length && rawDetailText.startsWith(summaryText)) {
-            rawDetailText = rawDetailText.slice(summaryText.length).replace(/^[\s.—-]+/, '').trim();
-        }
-        if (!rawDetailText || rawDetailText === summaryText) {
-            if (entitySentenceParts.length > 0) {
-                rawDetailText = `Trạng thái các chủ thể trên khung hình: ${entitySentenceParts.join("; ")}.`;
-            } else {
-                rawDetailText = summaryText;
-            }
-        }
-
-        const predText = stripMachineTokens((seg.prediction_next_4s || "Duy trì trạng thái tương tác an toàn trong các giây tiếp theo").trim());
-        const fullDescForModal = rawDetailText || summaryText;
-        const modalActionTitle = stripMachineTokens(getSegmentMilestoneTitle(seg) || summaryText);
-        const activeModelTier = (currentAnalysisResult && currentAnalysisResult.gemini_report && currentAnalysisResult.gemini_report.model_tier)
+        const predText = stripMachineTokens((seg.prediction_next_4s || "Duy trì trạng thái tương tác ổn định trong vài giây tới").trim()).replace(/[\(\)]/g, "").trim();
+        const fullDescForModal = narrativeProse || summaryText;
+        const modalActionTitle = actionHeadline || summaryText;
+        const activeModelTier = seg.model_tier || ((currentAnalysisResult && currentAnalysisResult.gemini_report && currentAnalysisResult.gemini_report.model_tier)
             ? currentAnalysisResult.gemini_report.model_tier
-            : "tier_1";
+            : "tier_1");
 
-        const summaryEscaped = escapeHtml(summaryText);
+        const summaryEscaped = escapeJsArg(actionHeadline || summaryText);
         const snapThumb = seg.snapshot_url 
             ? `<img src="${escapeHtml(seg.snapshot_url)}" class="seg-snapshot-thumb" 
                 onclick="openSnapshotModal('${escapeJsArg(seg.snapshot_url)}', '${escapeJsArg(seg.segment_id)}', '${escapeJsArg(modalActionTitle)}', '${escapeJsArg(seg.time_range)}', '${escapeJsArg(fullDescForModal)}', '${escapeJsArg(predText)}', '${escapeJsArg(activeModelTier)}')"
@@ -2892,8 +2941,10 @@ function renderTimelineSegments() {
                     <div class="seg-id-sub mono">${escapeHtml(formatSegmentLabel(seg.segment_id))}</div>
                 </td>
                 <td>
-                    <div class="seg-summary-line">${escapeHtml(summaryText)}</div>
-                    ${actorChipsHtml ? `<div class="seg-actors-compact-row">${actorChipsHtml}</div>` : ''}
+                    <div class="seg-prose-block">
+                        <div class="seg-action-headline">${escapeHtml(actionHeadline)}</div>
+                        <p class="seg-narrative-prose">${escapeHtml(narrativeProse)}</p>
+                    </div>
                 </td>
                 <td>
                     <div class="threat-header-row">
@@ -3040,111 +3091,78 @@ function renderExecutiveSceneNarrative(result) {
     );
     safeSetText("narrative-scene-context", sceneContext);
 
-    // Actors Pills - 2-tier Card (ID-Free Behavioral Role + Spatial Anchor)
+    // Behavioral Mechanics Cards (100% ID-Free Action Mechanics Summary)
     const actorsContainer = document.getElementById("narrative-actors-pills");
     if (actorsContainer) {
         actorsContainer.innerHTML = "";
-        const isCrowd = Boolean(
-            (result && result.is_crowd_scene) ||
-            gemini.is_crowd_scene ||
-            (actualCountRaw > 4) ||
-            ((result && result.peak_concurrent_persons) > 4)
-        );
         const overallSevKey = maxScore >= 8.0 || threatLevel.includes("NGUY") || threatLevel.includes("DANGER")
             ? "danger"
             : ((maxScore >= 4.0 || threatLevel.includes("CẢNH") || threatLevel.includes("CANH") || threatLevel.includes("WARN")) ? "warning" : "safe");
 
-        if (isCrowd) {
+        let mechanicsCards = Array.isArray(gemini.behavioral_mechanics_cards)
+            ? gemini.behavioral_mechanics_cards.slice(0, 3)
+            : [];
+
+        if (mechanicsCards.length === 0) {
+            const segList = Array.isArray(result && result.timeline_segments) ? result.timeline_segments : [];
+            const peakSeg = segList.reduce((best, cur) => {
+                const curS = parseFloat((cur && cur.danger_score) || 0);
+                const bestS = parseFloat((best && best.danger_score) || -1);
+                return curS > bestS ? cur : best;
+            }, null);
+
+            if (peakSeg) {
+                mechanicsCards.push({
+                    phase_label: `TIÊU ĐIỂM ĐỘNG TÁC · ${peakSeg.time_range || "00:00"}`,
+                    risk_tag: overallSevKey === "danger" ? "NGUY HIỂM" : (overallSevKey === "warning" ? "CẢNH BÁO" : "AN TOÀN"),
+                    mechanics_summary: peakSeg.chronological_mechanics || peakSeg.detailed_action || peakSeg.scene_summary || "Ghi nhận trạng thái vận động ổn định trong phân đoạn tiêu điểm."
+                });
+                mechanicsCards.push({
+                    phase_label: "ĐÁNH GIÁ TÁC ĐỘNG KHÔNG GIAN",
+                    risk_tag: overallSevKey === "danger" ? "NGUY HIỂM" : (overallSevKey === "warning" ? "CẢNH BÁO" : "AN TOÀN"),
+                    mechanics_summary: peakSeg.impact_assessment || gemini.detailed_diagnosis || "Không phát sinh lực va chạm bất thường giữa các hướng chuyển động trong khung hình."
+                });
+            } else {
+                mechanicsCards.push({
+                    phase_label: "CƠ CHẾ CHUYỂN ĐỘNG TOÀN CẢNH",
+                    risk_tag: overallSevKey === "danger" ? "NGUY HIỂM" : (overallSevKey === "warning" ? "CẢNH BÁO" : "AN TOÀN"),
+                    mechanics_summary: gemini.detailed_diagnosis || "Toàn bộ nhịp độ vận động và khoảng cách tương tác trong video duy trì ở ngưỡng ổn định."
+                });
+            }
+        }
+
+        mechanicsCards.forEach((mc) => {
+            const rawTone = String(mc.tone || "").toLowerCase();
+            const rTag = String(mc.tag || mc.risk_tag || "").toUpperCase();
+            let cardSev = overallSevKey;
+            if (rawTone === "danger" || rTag.includes("NGUY") || rTag.includes("DANGER")) cardSev = "danger";
+            else if (rawTone === "warning" || rTag.includes("CẢNH") || rTag.includes("CANH") || rTag.includes("WARN")) cardSev = "warning";
+            else if (rawTone === "safe" || rTag.includes("AN TOÀN") || rTag.includes("AN TOAN") || rTag.includes("SAFE")) cardSev = "safe";
+
+            const toneClass = cardSev === "danger"
+                ? "actor-tone-danger"
+                : (cardSev === "warning" ? "actor-tone-warning" : "actor-tone-safe");
+            const rawBadgeText = stripMachineTokens(mc.tag || mc.risk_tag || "").replace(/[\(\)]/g, "").trim();
+            const badgeLabel = rawBadgeText || (cardSev === "danger" ? "Nguy hiểm" : (cardSev === "warning" ? "Cảnh báo" : "An toàn"));
+            const phaseTitle = stripMachineTokens(mc.title || mc.phase_label || "CƠ CHẾ HÀNH VI").replace(/[\(\)]/g, "").trim();
+            const bodySummary = stripMachineTokens(mc.body || mc.mechanics_summary || "Duy trì vận động ổn định trong không gian.").replace(/[\(\)]/g, "").trim();
+
             const cardEl = document.createElement("div");
-            cardEl.className = "actor-chip-card";
+            cardEl.className = `actor-chip-card ${toneClass}`;
             cardEl.style.width = "100%";
             cardEl.innerHTML = `
                 <div class="actor-chip-header">
                     <div class="actor-chip-identity">
-                        <span class="actor-chip-id">BỐI CẢNH TOÀN CẢNH</span>
-                        <span class="actor-chip-role">Không gian tập trung nhiều cá nhân</span>
+                        <span class="actor-chip-id ${toneClass}">${escapeHtml(phaseTitle)}</span>
                     </div>
-                    <span class="actor-chip-anchor-badge">Cảnh đông người</span>
+                    <span class="actor-chip-anchor-badge">${escapeHtml(badgeLabel)}</span>
                 </div>
                 <div class="actor-chip-body">
-                    Khu vực tập trung đông người với sự tham gia và luân chuyển của nhiều cá nhân. Các nhóm chủ thể và tương tác tiêu điểm được phân tích chi tiết theo từng phân đoạn độc lập trong bảng dòng thời gian bên dưới.
+                    ${escapeHtml(bodySummary)}
                 </div>
             `;
             actorsContainer.appendChild(cardEl);
-        } else {
-            const maxAllowedCards = actualCountRaw > 0 ? Math.min(4, actualCountRaw) : 4;
-            const rawActors = Array.isArray(gemini.detected_actors) ? gemini.detected_actors.slice(0, maxAllowedCards) : [];
-
-            if (rawActors.length > 0) {
-                const usedAnchors = new Set();
-                rawActors.forEach((act, aIdx) => {
-                    const cardEl = document.createElement("div");
-                    const actTextRaw = String(act.true_action || act.posture_desc || "").toLowerCase();
-                    let actSev = overallSevKey;
-                    if (/(hoạt động bình thường|sinh hoạt tự nhiên|đứng quan sát|người ngoài cuộc)/.test(actTextRaw)) {
-                        actSev = "safe";
-                    } else if (overallSevKey === "danger" && /(tấn công|vung|đấm|đá|vật lộn|chống trả|xô xát|né đòn|giằng co|ngã)/.test(actTextRaw)) {
-                        actSev = "danger";
-                    }
-                    const resolved = resolveActorRoleAndAnchor(
-                        {
-                            role: act.role || act.actor_label,
-                            distinctive_anchor: act.distinctive_anchor || act.spatial_anchor,
-                            action: act.true_action || act.posture_desc
-                        },
-                        actSev,
-                        overallSevKey,
-                        aIdx,
-                        rawActors.length
-                    );
-                    let cleanAnchor = resolved.anchorText;
-                    if (rawActors.length === 2 && cleanAnchor && usedAnchors.has(cleanAnchor)) {
-                        cleanAnchor = cleanAnchor === "Bên trái" ? "Bên phải" : (cleanAnchor === "Bên phải" ? "Bên trái" : (aIdx === 0 ? "Bên trái" : "Bên phải"));
-                    }
-                    if (cleanAnchor) usedAnchors.add(cleanAnchor);
-
-                    const toneClass = actSev === "danger"
-                        ? "actor-tone-danger"
-                        : (actSev === "warning" ? "actor-tone-warning" : "actor-tone-safe");
-                    cardEl.className = `actor-chip-card ${toneClass}`;
-                    const anchorBadge = cleanAnchor ? `<span class="actor-chip-anchor-badge">${escapeHtml(cleanAnchor)}</span>` : '';
-                    const actionText = stripMachineTokens(act.true_action || act.posture_desc || 'Duy trì hoạt động ổn định trong phân cảnh.');
-                    cardEl.innerHTML = `
-                        <div class="actor-chip-header">
-                            <div class="actor-chip-identity">
-                                <span class="actor-chip-id ${toneClass}">${escapeHtml(resolved.roleText)}</span>
-                            </div>
-                            ${anchorBadge}
-                        </div>
-                        <div class="actor-chip-body">
-                            ${escapeHtml(actionText)}
-                        </div>
-                    `;
-                    actorsContainer.appendChild(cardEl);
-                });
-            } else {
-                const rawEntities = (result && Array.isArray(result.entities_detected) && result.entities_detected.length > 0)
-                    ? result.entities_detected.slice(0, maxAllowedCards)
-                    : ["Hoạt động bình thường · Trung tâm"];
-                rawEntities.forEach((entStr, eIdx) => {
-                    const resolved = resolveActorRoleAndAnchor({ id: entStr, role: entStr }, overallSevKey, overallSevKey, eIdx, rawEntities.length);
-                    const cardEl = document.createElement("div");
-                    cardEl.className = "actor-chip-card";
-                    cardEl.innerHTML = `
-                        <div class="actor-chip-header">
-                            <div class="actor-chip-identity">
-                                <span class="actor-chip-id">${escapeHtml(resolved.roleText)}</span>
-                            </div>
-                            ${resolved.anchorText ? `<span class="actor-chip-anchor-badge">${escapeHtml(resolved.anchorText)}</span>` : ''}
-                        </div>
-                        <div class="actor-chip-body">
-                            ${overallSevKey === "danger" ? "Tham gia trực tiếp vào diễn biến xung đột trong khung hình." : "Duy trì tương tác ổn định trong không gian quan sát."}
-                        </div>
-                    `;
-                    actorsContainer.appendChild(cardEl);
-                });
-            }
-        }
+        });
     }
 
     // 2. Chronological Evolution
@@ -3581,31 +3599,26 @@ function showEventFlowTooltip(e, segIndex) {
     const isWarn = (!isDanger && (numScore >= 4.0 || seg.severity === 'warning'));
     const sevLabel = isDanger ? 'Nguy hiểm' : (isWarn ? 'Cần chú ý' : 'An toàn');
     
-    const segSevKey = isDanger ? 'danger' : (isWarn ? 'warning' : 'safe');
-    const validEnts = (seg.entities || []).filter(ent => ent && String(ent.id || "") !== "KHÔNG GIAN" && ent.raw_id !== "ALL");
-    let actorsList = validEnts.map((ent, idx) => {
-        const effEntSev = segSevKey === 'safe' ? 'safe' : (ent.severity || segSevKey);
-        const resolved = resolveActorRoleAndAnchor(ent, effEntSev, segSevKey, idx, validEnts.length);
-        const label = resolved.anchorText ? `${resolved.roleText} · ${resolved.anchorText}` : resolved.roleText;
-        return `<strong>${escapeHtml(label)}</strong>: ${escapeHtml(stripMachineTokens(ent.action || 'Hoạt động bình thường'))}`;
-    }).join('<br>');
-    if (!actorsList) actorsList = 'Không có chuyển động bất thường';
+    const verdictLine = stripMachineTokens(seg.behavior_verdict || seg.macro_narrative || seg.scene_summary || seg.context_description || 'Phân đoạn ghi nhận vận động ổn định.').replace(/[\(\)]/g, '').trim();
+    const mechanicsLine = stripMachineTokens(seg.chronological_mechanics || seg.detailed_narrative || '').replace(/[\(\)]/g, '').trim();
+    const nextPredLine = stripMachineTokens(seg.prediction_next_4s || 'Tiếp tục theo dõi xu hướng chuyển động ở các giây tiếp theo.').replace(/[\(\)]/g, '').trim();
 
     tooltip.innerHTML = `
         <div style="font-weight: 700; font-size: 11.5px; margin-bottom: 4px; color: var(--text-primary);">
-            ${escapeHtml(seg.segment_id || '')} &bull; ${escapeHtml(timeStr)}
+            ${escapeHtml(formatSegmentLabel(seg.segment_id))} &bull; ${escapeHtml(timeStr)}
         </div>
         <div style="font-size: 12px; color: var(--accent-blue-text); font-weight: 700; margin-bottom: 6px;">
-            Mốc sự kiện: ${escapeHtml(stripMachineTokens(milestone))}
+            Cơ chế hành vi: ${escapeHtml(stripMachineTokens(seg.detailed_action || milestone).replace(/[\(\)]/g, '').trim())}
         </div>
         <div style="font-size: 11px; margin-bottom: 6px; color: var(--text-secondary); line-height: 1.4;">
-            ${escapeHtml(stripMachineTokens(seg.scene_summary || seg.context_description || 'Phân đoạn ghi nhận tương tác.'))}
+            ${escapeHtml(verdictLine)}
         </div>
+        ${mechanicsLine ? `<div style="font-size: 10.8px; margin-bottom: 6px; color: var(--text-secondary); line-height: 1.38;">${escapeHtml(mechanicsLine)}</div>` : ''}
         <div style="font-size: 11px; margin-bottom: 6px; color: var(--text-muted);">
             Cấp độ rủi ro: <strong style="color: ${isDanger ? 'var(--accent-crimson-text)' : (isWarn ? 'var(--accent-amber-text)' : 'var(--accent-emerald-text)')};">${sevLabel} &middot; ${score}/10</strong>
         </div>
         <div style="font-size: 10.5px; color: var(--text-tertiary); border-top: 1px solid var(--border-subtle); padding-top: 5px;">
-            ${actorsList}
+            <strong>Dự báo tiếp theo:</strong> ${escapeHtml(nextPredLine)}
         </div>
     `;
 
@@ -3780,8 +3793,11 @@ let lastFocusedQuotaTier = "tier_1";
 
 function normalizeActiveTierKey(rawTier) {
     const s = String(rawTier || "").toLowerCase();
-    if (s.includes("tier_2") || s.includes("3.5") || s.includes("1.5") || s.includes("fallback")) return "tier_2";
-    if (s.includes("tier_3") || s.includes("local") || s.includes("heuristic")) return "tier_3";
+    if (s.includes("tier_3") || s.includes("tier-3") || s.includes("local") || s.includes("heuristic")) return "tier_3";
+    if (s.includes("tier_1") || s.includes("tier-1") || s.includes("primary")) return "tier_1";
+    if (s.includes("tier_2") || s.includes("tier-2") || s.includes("fallback")) return "tier_2";
+    const liveModels = window.__liveTierModels || {};
+    if (liveModels.tier_2 && s === String(liveModels.tier_2).toLowerCase()) return "tier_2";
     return "tier_1";
 }
 
@@ -3914,6 +3930,15 @@ function updateQuotaDrawerUI(quotaMatrix, telemetryData) {
     }
 
     // Render Quota Matrix cards (Xúc tích, rõ ràng, focus đúng mô hình đang chạy thực tế)
+    if (quotaMatrix && typeof quotaMatrix === "object") {
+        window.__liveTierModels = window.__liveTierModels || {};
+        if (quotaMatrix.tier_1 && quotaMatrix.tier_1.model) {
+            window.__liveTierModels.tier_1 = quotaMatrix.tier_1.model;
+        }
+        if (quotaMatrix.tier_2 && quotaMatrix.tier_2.model) {
+            window.__liveTierModels.tier_2 = quotaMatrix.tier_2.model;
+        }
+    }
     const listEl = document.getElementById("drawer-quota-list");
     if (!listEl) return;
 
@@ -4039,30 +4064,113 @@ let osBranchZState = {
     isStall: false
 };
 
+let currentOSLabCap = 16;
+let currentOSLabDelay = 0;
+
+function capSliderPosToValue(pos) {
+    const p = Math.max(0, Math.min(300, Number(pos) || 0));
+    let val;
+    if (p <= 100) {
+        val = 1 + (p / 100) * 15;
+    } else if (p <= 200) {
+        val = 16 + ((p - 100) / 100) * 48;
+    } else {
+        val = 64 + ((p - 200) / 100) * 64;
+    }
+    return Math.max(1, Math.min(128, Math.round(val)));
+}
+
+function capValueToSliderPos(val) {
+    const v = Math.max(1, Math.min(128, Number(val) || 1));
+    let pos;
+    if (v <= 16) {
+        pos = ((v - 1) / 15) * 100;
+    } else if (v <= 64) {
+        pos = 100 + ((v - 16) / 48) * 100;
+    } else {
+        pos = 200 + ((v - 64) / 64) * 100;
+    }
+    return Math.max(0, Math.min(300, Math.round(pos)));
+}
+
+function delaySliderPosToValue(pos) {
+    const p = Math.max(0, Math.min(300, Number(pos) || 0));
+    let val;
+    if (p <= 100) {
+        val = (p / 100) * 75;
+    } else if (p <= 200) {
+        val = 75 + ((p - 100) / 100) * 105;
+    } else {
+        val = 180 + ((p - 200) / 100) * 320;
+    }
+    const stepped = Math.round(val / 5) * 5;
+    return Math.max(0, Math.min(500, stepped));
+}
+
+function delayValueToSliderPos(val) {
+    const v = Math.max(0, Math.min(500, Number(val) || 0));
+    let pos;
+    if (v <= 75) {
+        pos = (v / 75) * 100;
+    } else if (v <= 180) {
+        pos = 100 + ((v - 75) / 105) * 100;
+    } else {
+        pos = 200 + ((v - 180) / 320) * 100;
+    }
+    return Math.max(0, Math.min(300, Math.round(pos)));
+}
+
+function setOSLabCapTick(capVal) {
+    const policySelect = document.getElementById("os-lab-policy-select")
+        || document.getElementById("vid-z-policy-select")
+        || document.getElementById("pf-z-policy-select");
+    const policyVal = policySelect ? policySelect.value : "drop_oldest";
+    document.querySelectorAll(".preflight-z-btn").forEach(btn => btn.classList.remove("active"));
+    syncAllOSLabControls(capVal, currentOSLabDelay, policyVal);
+    updateDualModeEvaluation(capVal, currentOSLabDelay, policyVal);
+    commitOSLabConfig(false);
+}
+
+function setOSLabDelayTick(delayVal) {
+    const policySelect = document.getElementById("os-lab-policy-select")
+        || document.getElementById("vid-z-policy-select")
+        || document.getElementById("pf-z-policy-select");
+    const policyVal = policySelect ? policySelect.value : "drop_oldest";
+    document.querySelectorAll(".preflight-z-btn").forEach(btn => btn.classList.remove("active"));
+    syncAllOSLabControls(currentOSLabCap, delayVal, policyVal);
+    updateDualModeEvaluation(currentOSLabCap, delayVal, policyVal);
+    commitOSLabConfig(false);
+}
+
 function syncAllOSLabControls(capVal, delayVal, policyVal) {
+    currentOSLabCap = capVal;
+    currentOSLabDelay = delayVal;
+    const capPos = capValueToSliderPos(capVal);
+    const delayPos = delayValueToSliderPos(delayVal);
+
     const c1 = document.getElementById("os-lab-cap-slider");
     const d1 = document.getElementById("os-lab-delay-slider");
     const p1 = document.getElementById("os-lab-policy-select");
-    if (c1 && parseInt(c1.value, 10) !== capVal) c1.value = capVal;
-    if (d1 && parseInt(d1.value, 10) !== delayVal) d1.value = delayVal;
+    if (c1 && parseInt(c1.value, 10) !== capPos) c1.value = capPos;
+    if (d1 && parseInt(d1.value, 10) !== delayPos) d1.value = delayPos;
     if (p1 && p1.value !== policyVal) p1.value = policyVal;
 
     const c2 = document.getElementById("vid-z-cap-slider");
     const d2 = document.getElementById("vid-z-delay-slider");
     const p2 = document.getElementById("vid-z-policy-select");
-    if (c2 && parseInt(c2.value, 10) !== capVal) c2.value = capVal;
-    if (d2 && parseInt(d2.value, 10) !== delayVal) d2.value = delayVal;
+    if (c2 && parseInt(c2.value, 10) !== capPos) c2.value = capPos;
+    if (d2 && parseInt(d2.value, 10) !== delayPos) d2.value = delayPos;
     if (p2 && p2.value !== policyVal) p2.value = policyVal;
 
     const c3 = document.getElementById("pf-z-cap-slider");
     const d3 = document.getElementById("pf-z-delay-slider");
     const p3 = document.getElementById("pf-z-policy-select");
-    if (c3 && parseInt(c3.value, 10) !== capVal) c3.value = capVal;
-    if (d3 && parseInt(d3.value, 10) !== delayVal) d3.value = delayVal;
+    if (c3 && parseInt(c3.value, 10) !== capPos) c3.value = capPos;
+    if (d3 && parseInt(d3.value, 10) !== delayPos) d3.value = delayPos;
     if (p3 && p3.value !== policyVal) p3.value = policyVal;
 
-    const capPct = Math.max(0, Math.min(100, ((capVal - 1) / 127) * 100));
-    const delayPct = Math.max(0, Math.min(100, (delayVal / 500) * 100));
+    const capPct = Math.max(0, Math.min(100, (capPos / 300) * 100));
+    const delayPct = Math.max(0, Math.min(100, (delayPos / 300) * 100));
     [c1, c2, c3].forEach(el => {
         if (el) el.style.setProperty("--slider-pct", `${capPct.toFixed(1)}%`);
     });
@@ -4131,8 +4239,8 @@ function onPreflightZControlInput() {
     const capSlider = document.getElementById("pf-z-cap-slider");
     const delaySlider = document.getElementById("pf-z-delay-slider");
     const policySelect = document.getElementById("pf-z-policy-select");
-    const capVal = capSlider ? parseInt(capSlider.value, 10) : 16;
-    const delayVal = delaySlider ? parseInt(delaySlider.value, 10) : 0;
+    const capVal = capSlider ? capSliderPosToValue(parseInt(capSlider.value, 10)) : 16;
+    const delayVal = delaySlider ? delaySliderPosToValue(parseInt(delaySlider.value, 10)) : 0;
     const policyVal = policySelect ? policySelect.value : "drop_oldest";
 
     document.querySelectorAll(".preflight-z-btn").forEach(btn => btn.classList.remove("active"));
@@ -4142,13 +4250,19 @@ function onPreflightZControlInput() {
 }
 
 function syncPreflightZInputs(showNotification = false) {
-    const pfBuf = document.getElementById("pf-z-buf") || document.getElementById("pf-z-cap-slider");
-    const pfDelay = document.getElementById("pf-z-delay") || document.getElementById("pf-z-delay-slider");
+    const pfBufLegacy = document.getElementById("pf-z-buf");
+    const pfDelayLegacy = document.getElementById("pf-z-delay");
+    const pfBufSlider = document.getElementById("pf-z-cap-slider");
+    const pfDelaySlider = document.getElementById("pf-z-delay-slider");
     const pfPolicy = document.getElementById("pf-z-policy") || document.getElementById("pf-z-policy-select");
-    if (!pfBuf || !pfDelay || !pfPolicy) return;
+    if ((!pfBufLegacy && !pfBufSlider) || (!pfDelayLegacy && !pfDelaySlider) || !pfPolicy) return;
 
-    const capVal = parseInt(pfBuf.value, 10) || 4;
-    const delayVal = parseInt(pfDelay.value, 10) || 0;
+    const capVal = pfBufLegacy
+        ? (parseInt(pfBufLegacy.value, 10) || 4)
+        : capSliderPosToValue(parseInt(pfBufSlider.value, 10));
+    const delayVal = pfDelayLegacy
+        ? (parseInt(pfDelayLegacy.value, 10) || 0)
+        : delaySliderPosToValue(parseInt(pfDelaySlider.value, 10));
     const policyVal = pfPolicy.value || "drop_oldest";
 
     syncAllOSLabControls(capVal, delayVal, policyVal);
@@ -4160,8 +4274,8 @@ function onOSLabSliderInput() {
     const capSlider = document.getElementById("os-lab-cap-slider");
     const delaySlider = document.getElementById("os-lab-delay-slider");
     const policySelect = document.getElementById("os-lab-policy-select");
-    const capVal = capSlider ? parseInt(capSlider.value, 10) : 16;
-    const delayVal = delaySlider ? parseInt(delaySlider.value, 10) : 0;
+    const capVal = capSlider ? capSliderPosToValue(parseInt(capSlider.value, 10)) : 16;
+    const delayVal = delaySlider ? delaySliderPosToValue(parseInt(delaySlider.value, 10)) : 0;
     const policyVal = policySelect ? policySelect.value : "drop_oldest";
 
     syncAllOSLabControls(capVal, delayVal, policyVal);
@@ -4177,8 +4291,8 @@ function onVideoZControlInput() {
     const capSlider = document.getElementById("vid-z-cap-slider");
     const delaySlider = document.getElementById("vid-z-delay-slider");
     const policySelect = document.getElementById("vid-z-policy-select");
-    const capVal = capSlider ? parseInt(capSlider.value, 10) : 16;
-    const delayVal = delaySlider ? parseInt(delaySlider.value, 10) : 0;
+    const capVal = capSlider ? capSliderPosToValue(parseInt(capSlider.value, 10)) : 16;
+    const delayVal = delaySlider ? delaySliderPosToValue(parseInt(delaySlider.value, 10)) : 0;
     const policyVal = policySelect ? policySelect.value : "drop_oldest";
 
     syncAllOSLabControls(capVal, delayVal, policyVal);
@@ -4396,8 +4510,8 @@ async function runOSLiveBenchmark() {
     const btn = document.getElementById("btn-run-os-bench");
     const capSlider = document.getElementById("os-lab-cap-slider");
     const delaySlider = document.getElementById("os-lab-delay-slider");
-    const capVal = capSlider ? parseInt(capSlider.value, 10) : 16;
-    const delayVal = delaySlider ? parseInt(delaySlider.value, 10) : 0;
+    const capVal = capSlider ? capSliderPosToValue(parseInt(capSlider.value, 10)) : currentOSLabCap;
+    const delayVal = delaySlider ? delaySliderPosToValue(parseInt(delaySlider.value, 10)) : currentOSLabDelay;
 
     if (btn) {
         btn.disabled = true;
@@ -4438,8 +4552,8 @@ async function commitOSLabConfig(triggerBurst = false) {
     const capSlider = document.getElementById("os-lab-cap-slider");
     const delaySlider = document.getElementById("os-lab-delay-slider");
     const policySelect = document.getElementById("os-lab-policy-select");
-    const capVal = capSlider ? parseInt(capSlider.value, 10) : 16;
-    const delayVal = delaySlider ? parseInt(delaySlider.value, 10) : 0;
+    const capVal = capSlider ? capSliderPosToValue(parseInt(capSlider.value, 10)) : currentOSLabCap;
+    const delayVal = delaySlider ? delaySliderPosToValue(parseInt(delaySlider.value, 10)) : currentOSLabDelay;
     const policyVal = policySelect ? policySelect.value : "drop_oldest";
 
     try {
@@ -4463,8 +4577,8 @@ async function commitOSLabConfig(triggerBurst = false) {
 async function applyOSLabPreset(capVal, delayVal, triggerBurst = true) {
     const capSlider = document.getElementById("os-lab-cap-slider");
     const delaySlider = document.getElementById("os-lab-delay-slider");
-    if (capSlider) capSlider.value = capVal;
-    if (delaySlider) delaySlider.value = delayVal;
+    if (capSlider) capSlider.value = capValueToSliderPos(capVal);
+    if (delaySlider) delaySlider.value = delayValueToSliderPos(delayVal);
     onOSLabSliderInput();
     await commitOSLabConfig(triggerBurst);
     showToast(`Đã áp dụng kịch bản HĐH: Bounded Buffer N=${capVal}, Độ trễ Consumer=${delayVal}ms`, "info");
@@ -5066,7 +5180,7 @@ function renderLivePipelineModalDOM(st) {
                         <span class="os-frame-card-tag mono">#${f.frame_idx} · ${escapeHtml(f.time_str || '00:00')}</span>
                         <span class="os-frame-card-step mono">t${idx + 1}</span>
                         <div class="os-frame-card-foot mono">
-                            <span>${f.persons || 0} ID</span>
+                            <span>${f.persons || 0} người</span>
                         </div>
                     `;
                 } else {
@@ -7247,3 +7361,4 @@ window.populateVideoParallelSplitView = populateVideoParallelSplitView;
 window.selectPreflightZPreset = selectPreflightZPreset;
 window.syncPreflightZInputs = syncPreflightZInputs;
 window.onPreflightZControlInput = onPreflightZControlInput;
+window.toggleFreezePane = toggleFreezePane;

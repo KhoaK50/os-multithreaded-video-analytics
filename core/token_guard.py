@@ -50,7 +50,7 @@ class TokenGuard:
         orchestrator: Optional[Any] = None
     ):
         self.api_key = api_key or getattr(CONFIG, "GEMINI_API_KEY", os.getenv("GEMINI_API_KEY", ""))
-        self.model_name = model_name or getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.8-flash")
+        self.model_name = model_name or getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.5-flash-lite")
         self.orchestrator = orchestrator
         self.client = None
         if self.api_key:
@@ -392,7 +392,7 @@ class TokenGuard:
         Tổng hợp báo cáo video đa tầng (Multi-Image Batch Request):
         1. Golden Cache thẩm định đầu tiên (0 token, 0ms, đối soát chính xác).
         2. Điều tiết nhịp độ (Pacing >= 4.2s) tránh xung đột hạn mức với Live Camera.
-        3. Phân tầng: Tier 1 (gemini-3.8-flash) -> Tier 2 (gemini-3.5-flash) -> Tier 3 (Arbiter).
+        3. Phân tầng: Tier 1 (gemini-3.5-flash-lite) -> Tier 2 (gemini-3.1-flash-lite) -> Tier 3 (Arbiter).
         4. Gửi đồng loạt keyframe các phân đoạn trong 1 request duy nhất (< 1,800 tokens, 100% trong hạn mức 15 RPM).
         """
         # 1. Thẩm định qua Golden Cache trước tiên (Bảo toàn 100% trải nghiệm & 0 Token)
@@ -775,18 +775,479 @@ HƯỚNG DẪN QUAN SÁT THỊ GIÁC & ĐÁNH GIÁ MỨC ĐỘ NGUY CƠ:
         if isinstance(segs, list):
             for seg in segs:
                 if isinstance(seg, dict):
-                    for sk in ("macro_narrative", "detailed_action", "dominant_posture", "detailed_narrative", "focal_actors_desc", "context_description", "prediction_next_4s", "degraded_action", "degraded_narrative"):
+                    for sk in (
+                        "macro_narrative", "detailed_action", "dominant_posture",
+                        "behavior_verdict", "chronological_mechanics", "impact_assessment",
+                        "detailed_narrative", "focal_actors_desc", "context_description",
+                        "prediction_next_4s", "degraded_action", "degraded_narrative"
+                    ):
                         if sk in seg and seg[sk]:
                             seg[sk] = cls._clean_human_video_text(seg[sk])
-                    seg_actors = seg.get("segment_actors")
-                    if isinstance(seg_actors, list):
-                        for sa in seg_actors:
-                            if isinstance(sa, dict):
-                                sa.pop("tag_id", None)
-                                for sak in ("spatial_anchor", "role", "action", "posture"):
-                                    if sak in sa and sa[sak]:
-                                        c_sa = re.sub(r'\[?\bID\s*#?\s*\d+\b\]?', '', str(sa[sak]), flags=re.IGNORECASE)
-                                        c_sa = re.sub(r'\([^)]*\)', '', c_sa)
-                                        sa[sak] = re.sub(r'\s{2,}', ' ', c_sa).strip(' ·-—:,;/[]')
+                    seg["segment_actors"] = []
+        data["detected_actors"] = []
         return data
+
+    @staticmethod
+    def _strip_parens_and_ids(text: Any) -> str:
+        """Làm sạch triệt để mọi mã số định danh và chú thích ngoặc đơn trong văn bản hiển thị."""
+        if not text:
+            return ""
+        s = TokenGuard._clean_human_video_text(text)
+        s = re.sub(r'\([^)]*\)', '', s)
+        s = re.sub(r'\[\s*(?:ô|mốc|khung|hình)?\s*[1-4]\s*\]', '', s, flags=re.IGNORECASE)
+        s = re.sub(r'\b(?:ở|tại|từ|qua|sang)?\s*(?:ô|khung\s+hình|hình)\s*(?:số\s*)?[1-4]\b', '', s, flags=re.IGNORECASE)
+        s = re.sub(r'\s{2,}', ' ', s)
+        s = re.sub(r'\s+([,.;:!?])', r'\1', s)
+        s = re.sub(r'^[,.;:\-\s]+', '', s).strip()
+        if s and s[0].islower():
+            s = s[0].upper() + s[1:]
+        return s
+
+    @staticmethod
+    def build_segment_quad_image(frames_list: List[np.ndarray]) -> Optional[np.ndarray]:
+        """
+        Ghép chuỗi 4 mốc thời gian liên tiếp của riêng 1 phân đoạn (Khởi đầu -> Diễn biến -> Cao trào -> Kết thúc)
+        thành ảnh lưới 2x2 sắc nét 960x540 (480x270 mỗi ô) để mô hình nắm bắt trọn vẹn tiến trình động tác.
+        """
+        valid_frames = [f for f in (frames_list or []) if isinstance(f, np.ndarray) and f.size > 0]
+        if not valid_frames:
+            return None
+        if len(valid_frames) == 1:
+            f0 = valid_frames[0]
+            h, w = f0.shape[:2]
+            scale = min(640.0 / max(1, w), 360.0 / max(1, h), 1.0)
+            return cv2.resize(f0, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA) if scale < 1.0 else f0.copy()
+
+        if len(valid_frames) == 2:
+            chosen = [valid_frames[0], valid_frames[0], valid_frames[1], valid_frames[1]]
+        elif len(valid_frames) == 3:
+            chosen = [valid_frames[0], valid_frames[1], valid_frames[1], valid_frames[2]]
+        else:
+            idxs = [0, len(valid_frames) // 3, (2 * len(valid_frames)) // 3, len(valid_frames) - 1]
+            chosen = [valid_frames[i] for i in idxs]
+
+        cell_w, cell_h = 480, 270
+        grid_bgr = np.zeros((cell_h * 2, cell_w * 2, 3), dtype=np.uint8)
+        for idx, frm in enumerate(chosen[:4]):
+            cell = cv2.resize(frm, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+            # Đánh số thứ tự nhỏ gọn 1..4 ở góc trên trái để định hướng chiều thời gian mà không gây nhiễu chữ kỹ thuật
+            cv2.rectangle(cell, (6, 6), (28, 26), (15, 18, 24), -1)
+            cv2.putText(cell, str(idx + 1), (12, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (240, 244, 248), 1, cv2.LINE_AA)
+            r_pos, c_pos = idx // 2, idx % 2
+            y0, x0 = r_pos * cell_h, c_pos * cell_w
+            grid_bgr[y0:y0 + cell_h, x0:x0 + cell_w] = cell
+        return grid_bgr
+
+    def _synthesize_local_single_segment(self, seg_meta: Dict[str, Any]) -> Dict[str, Any]:
+        """Tổng hợp mô tả hành vi tự nhiên nội bộ cho 1 phân đoạn khi toàn bộ Cloud API tạm vắng."""
+        s_id = str(seg_meta.get("segment_id", "SEG-01"))
+        loc_sc = float(seg_meta.get("local_score", 0.0))
+        has_fall = bool(seg_meta.get("has_fall_signal", False))
+        has_scuffle = bool(seg_meta.get("has_optical_scuffle", False))
+        loc_sev = str(seg_meta.get("local_severity", "safe")).lower()
+
+        if loc_sc >= 7.8 or loc_sev == "danger" or has_scuffle or has_fall:
+            lvl = "NGUY HIỂM"
+            score = round(min(9.6, max(8.2, loc_sc)), 1)
+            if has_fall and not has_scuffle and loc_sc < 8.6:
+                act_title = "Người trong cảnh mất thăng bằng ngã xuống sàn"
+                dom_post = "Ngã sụp trên mặt sàn"
+                narrative = (
+                    "Một người trong khung cảnh bất ngờ chao đảo rồi ngã sụp nhanh xuống mặt sàn mà không kịp chống đỡ. "
+                    "Sau cú ngã, người này nằm thấp dưới nền nhà và hầu như không còn cử động rõ rệt, cần có người tiếp cận kiểm tra và hỗ trợ ngay."
+                )
+                macro = "Một người bất ngờ mất thăng bằng ngã sụp xuống mặt sàn và nằm yên cần được hỗ trợ."
+                pred = "Người bị ngã vẫn nằm thấp trên sàn và cần người xung quanh tới đỡ dậy hoặc kiểm tra sức khỏe."
+                deg_act = "Ngã nằm thấp trên mặt sàn"
+                deg_nar = "Quan sát thấy một người chuyển từ tư thế đứng xuống nằm thấp trên mặt sàn."
+            else:
+                act_title = "Xô xát và vung tay tấn công ở cự ly gần"
+                dom_post = "Áp sát giằng co xô xát"
+                narrative = (
+                    "Hai bên lao sát vào nhau rồi liên tục vung tay tấn công và xô đẩy quyết liệt ngay ở cự ly gần. "
+                    "Các động tác giằng co, che chắn và va chạm tay chân diễn ra dồn dập khiến không khí hết sức căng thẳng, cần can ngăn kịp thời."
+                )
+                macro = "Hai bên lao vào áp sát, vung tay xô đẩy và giằng co trực diện với nhau."
+                pred = "Cuộc xô xát có nguy cơ tiếp diễn gay gắt nếu chưa có người xung quanh vào can ngăn."
+                deg_act = "Áp sát xô đẩy ở cự ly gần"
+                deg_nar = "Hai người áp sát vào nhau kèm theo các động tác xô đẩy và giằng co mạnh."
+        elif loc_sc >= 4.0 or loc_sev == "warning":
+            lvl = "CẢNH BÁO"
+            score = round(min(5.8, max(4.6, loc_sc)), 1)
+            act_title = "Tiến sát đối mặt với cử chỉ tranh cãi căng thẳng"
+            dom_post = "Đứng đối diện căng thẳng"
+            narrative = (
+                "Mọi người bước nhanh lại gần và đứng đối diện sát nhau với thái độ khá gay gắt. "
+                "Dù xuất hiện những cử chỉ tay tranh luận căng thẳng, các bên hiện vẫn giữ khoảng cách nhất định và chưa xảy ra động tác đánh nhau."
+            )
+            macro = "Các bên tiến lại đứng đối diện khá gần với cử chỉ tranh luận căng thẳng nhưng chưa xô xát."
+            pred = "Cuộc trao đổi căng thẳng có thể tiếp tục kéo dài hoặc dịu xuống nếu các bên lùi lại."
+            deg_act = "Đứng đối diện trao đổi gần"
+            deg_nar = "Mọi người đứng đối diện nhau ở khoảng cách gần với cử chỉ trao đổi khá căng thẳng."
+        else:
+            lvl = "AN TOÀN"
+            score = round(min(2.0, max(0.8, loc_sc if loc_sc > 0 else 1.0)), 1)
+            act_title = "Mọi người sinh hoạt và trao đổi bình thường"
+            dom_post = "Tư thế sinh hoạt tự nhiên"
+            narrative = (
+                "Mọi người trong khung cảnh giữ tư thế ngồi và đứng tự nhiên, trò chuyện hoặc tập trung vào công việc thường ngày. "
+                "Các cử chỉ tay chân và nhịp đi lại diễn ra nhẹ nhàng, thoải mái, không có bất kỳ biểu hiện bất hòa hay xô xát nào."
+            )
+            macro = "Mọi người duy trì tư thế sinh hoạt, làm việc và trao đổi ôn hòa, tự nhiên."
+            pred = "Nhịp sinh hoạt yên tĩnh và bình thường sẽ tiếp tục duy trì trong vài giây tới."
+            deg_act = "Sinh hoạt bình thường tại chỗ"
+            deg_nar = "Mọi người giữ vị trí và tư thế sinh hoạt tự nhiên, ổn định trong phòng."
+
+        return {
+            "segment_id": s_id,
+            "macro_narrative": macro.strip(),
+            "detailed_action": act_title,
+            "dominant_posture": dom_post,
+            "behavior_verdict": "",
+            "chronological_mechanics": narrative,
+            "impact_assessment": "",
+            "detailed_narrative": narrative,
+            "context_description": narrative,
+            "weapon_detected": None,
+            "threat_score": score,
+            "threat_level": lvl,
+            "prediction_next_4s": pred,
+            "degraded_action": deg_act,
+            "degraded_narrative": deg_nar,
+            "model_tier": "Tier-3 Local Arbiter",
+            "token_usage": 0
+        }
+
+    def analyze_single_segment(
+        self,
+        seg_meta: Dict[str, Any],
+        seg_image: Optional[np.ndarray],
+        prev_segment_summary: str = ""
+    ) -> Dict[str, Any]:
+        """
+        Phân tích độc lập cho ĐÚNG 1 PHÂN ĐOẠN bằng ngôn ngữ tự sự tự nhiên của con người:
+        - Đánh giá khách quan 100% dựa trên bằng chứng thị giác thực tế của ảnh gốc sạch (không tiêm gợi ý động học nhiễu, không truyền định kiến từ phân đoạn trước).
+        - Viết đoạn văn liền mạch, tự nhiên, sinh động như người thật quan sát kể lại hành vi và hành động (bỏ hoàn toàn cấu trúc chia 3 bước máy móc).
+        - Chỉ ghi nhận hung khí khi thực sự nhìn thấy vũ khí / vật nguy hiểm cầm trên tay để uy hiếp hoặc tấn công.
+        """
+        s_id = str(seg_meta.get("segment_id", "SEG-01"))
+        seg_idx = int(seg_meta.get("segment_index", 1))
+        total_segs = int(seg_meta.get("total_segments", 1))
+        t_rng = str(seg_meta.get("time_range", "00:00 ➔ 00:04"))
+        is_quad = bool(seg_meta.get("is_quad", False))
+
+        if seg_image is None or (isinstance(seg_image, np.ndarray) and seg_image.size == 0):
+            return self._synthesize_local_single_segment(seg_meta)
+
+        img_guide = (
+            "Ảnh đính kèm gồm 4 khung cảnh nhỏ đánh số 1 -> 2 -> 3 -> 4 theo thứ tự thời gian liên tiếp từ trái sang phải, từ trên xuống dưới của cùng một phân đoạn ngắn."
+            if is_quad else
+            "Ảnh đính kèm là khung cảnh đại diện cho diễn biến của phân đoạn ngắn này."
+        )
+
+        prompt = f"""Bạn là một người quan sát tinh tế, khách quan và giàu khả năng diễn đạt tiếng Việt tự nhiên.
+{img_guide}
+Khung thời gian phân đoạn: {t_rng} (Phân đoạn {seg_idx}/{total_segs}).
+
+NHIỆM VỤ CỐT LÕI — MIÊU TẢ ĐÚNG SỰ THẬT TRÊN ẢNH BẰNG NGÔN TỪ TỰ NHIÊN, ĐỜI THƯỜNG:
+1. Quan sát trung thực 100% những gì mắt thường nhìn thấy trên ảnh. TUYỆT ĐỐI KHÔNG suy diễn hay bịa đặt ra cảnh đánh nhau, giằng co hoặc đối đầu căng thẳng nếu trên ảnh mọi người chỉ đang ngồi học, đứng nói chuyện, nhìn nhau trao đổi hoặc đi lại bình thường.
+2. Viết trường "detailed_narrative" thành một đoạn văn xuôi liền mạch gồm 2 đến 3 câu tiếng Việt thật tự nhiên, mượt mà và có hồn như đang kể lại cho người dùng biết: những người trong cảnh đang ở đâu, làm gì, hành động và tương tác với nhau như thế nào.
+   - Hãy dùng các danh từ đời thường phù hợp với hình ảnh thực tế như: nhóm học sinh, nam sinh, nữ sinh, cô giáo, hai thanh niên, người đàn ông, mọi người trong phòng...
+   - KHÔNG đánh mã ID, KHÔNG gọi máy móc là "chủ thể", "đối tượng", "cá nhân", "mục tiêu", "Người A / Người B".
+   - KHÔNG chia bước, KHÔNG dùng văn mẫu khô cứng kiểu: "Mở đầu phân đoạn...", "Ở giữa phân đoạn...", "Tiếp theo...", "Cuối phân đoạn...", "Kết thúc phân đoạn...", "Hành vi được xếp vào mức...", "Cường độ vận động...", "Lực tác động...".
+
+3. QUY CHUẨN PHÂN LOẠI MỨC ĐỘ KHÁCH QUAN:
+   - "AN TOÀN" (điểm 0.6 - 2.2): Học sinh ngồi tại bàn, đứng thành nhóm trò chuyện, quay người trao đổi, đi lại, làm việc hoặc nhìn nhau nói chuyện bình thường mà không có hành động hung hãn hay xô xát. Lưu ý: Chỉ đứng gần nhau, đứng đối diện nói chuyện hay nét mặt nghiêm túc trong lớp học/phòng làm việc vẫn là "AN TOÀN".
+   - "CẢNH BÁO" (điểm 4.5 - 5.8): Chỉ dùng khi thấy rõ cử chỉ gây hấn trước xung đột như lao sát mặt thách thức, chỉ tay sát mặt quát tháo gay gắt, túm cổ áo, đẩy nhẹ hoặc giơ hai tay thủ thế sắp đánh nhau nhưng chưa tung đòn.
+   - "NGUY HIỂM" (điểm 8.0 - 9.6): Chỉ dùng khi trên ảnh thực sự diễn ra bạo lực thể xác như vung tay đấm, tát, vung chân đá, đạp, xô đẩy mạnh làm mất thăng bằng, ôm ghì vật lộn, ẩu đả, cầm hung khí tấn công, hoặc có người bị ngã nằm gục dưới sàn.
+
+4. NHẬN DIỆN HUNG KHÍ CHẶT CHẼ ("weapon_detected"):
+   - Chỉ điền tên hung khí cụ thể như "Dao cầm tay", "Gậy gỗ", "Thanh sắt", "Ống tuýp", "Ghế cầm tay tấn công" khi nhìn thấy THẬT RÕ vũ khí hoặc vật nguy hiểm đang cầm trên tay để uy hiếp/đánh người.
+   - Nếu tay không hoặc chỉ cầm đồ dùng học tập/sinh hoạt bình thường như bút viết, thước, sách vở, điện thoại, cặp sách thì BẮT BUỘC trả về null.
+
+5. QUY TẮC SẠCH CHỮ:
+   - CẤM TUYỆT ĐỐI dùng dấu ngoặc đơn hoặc ngoặc vuông trong mọi câu chữ trả về.
+   - CẤM nhắc đến từ kỹ thuật như: ô 1, ô 2, ô 3, ô 4, khung hình, ảnh ghép, camera, góc máy, px, động năng, xung lực, trục thân.
+
+Trả về ĐÚNG ĐỊNH DẠNG JSON thuần sau:
+{{
+  "threat_level": "AN TOÀN" | "CẢNH BÁO" | "NGUY HIỂM",
+  "threat_score": 1.2,
+  "detailed_action": "Tiêu đề ngắn gọn, tự nhiên 5-10 từ nêu đúng hành động chính đang diễn ra",
+  "dominant_posture": "Tư thế chính bằng ngôn ngữ đời thường trong 3-6 từ",
+  "macro_narrative": "Một câu tóm tắt tự nhiên 15-25 từ khái quát đúng hành vi trong đoạn",
+  "detailed_narrative": "Đoạn văn tự nhiên 2-3 câu miêu tả chân thực hành vi, cử chỉ và sự tương tác giữa mọi người trong cảnh",
+  "weapon_detected": "Tên hung khí cụ thể nếu thấy thật rõ" | null,
+  "prediction_next_4s": "Một câu tự nhiên dự đoán hợp lý hành động tiếp theo trong vài giây tới",
+  "degraded_action": "Cụm từ ngắn 4-8 từ mô tả hành vi khi quan sát ở tốc độ khung hình thưa",
+  "degraded_narrative": "Một câu tự nhiên 15-24 từ mô tả diễn biến khi bị lỡ mất các chuyển động nhanh ở giữa"
+}}
+"""
+
+        # Mã hóa ảnh JPEG sắc nét gọn nhẹ (~35-55 KB)
+        rgb_img = cv2.cvtColor(seg_image, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb_img)
+        buf = io.BytesIO()
+        pil_img.save(buf, format="JPEG", quality=84)
+        img_part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+
+        contents = [prompt, img_part]
+        config = types.GenerateContentConfig(
+            temperature=0.25,
+            max_output_tokens=1000,
+            response_mime_type="application/json"
+        )
+
+        orch = self._resolve_orchestrator()
+        data = None
+        used_tier_str = "Tier-3 Local Arbiter"
+
+        if orch is not None and hasattr(orch, "execute_segment_analysis"):
+            raw_data, used_tier = orch.execute_segment_analysis(contents=contents, config=config)
+            if isinstance(raw_data, dict) and raw_data:
+                data = raw_data
+                used_tier_str = getattr(used_tier, "value", str(used_tier))
+        elif self.client is not None:
+            try:
+                resp = self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=config
+                )
+                toks = 0
+                if hasattr(resp, "usage_metadata") and resp.usage_metadata:
+                    toks = getattr(resp.usage_metadata, "total_token_count", 0) or 0
+                parsed = json.loads((resp.text or "{}").strip())
+                if isinstance(parsed, dict):
+                    parsed["token_usage"] = int(toks)
+                    data = parsed
+                    used_tier_str = f"Tier-1 {self.model_name}"
+            except Exception as e_direct:
+                logger.warning(f"[TokenGuard] Lỗi gọi trực tiếp analyze_single_segment ({e_direct}).")
+
+        if not isinstance(data, dict) or not data:
+            return self._synthesize_local_single_segment(seg_meta)
+
+        fallback_local = self._synthesize_local_single_segment(seg_meta)
+        narrative = self._strip_parens_and_ids(
+            data.get("detailed_narrative")
+            or " ".join(
+                p for p in (
+                    data.get("behavior_verdict", ""),
+                    data.get("chronological_mechanics", ""),
+                    data.get("impact_assessment", "")
+                ) if p
+            )
+        ) or fallback_local["detailed_narrative"]
+        macro = self._strip_parens_and_ids(data.get("macro_narrative")) or narrative
+        det_act = self._strip_parens_and_ids(data.get("detailed_action")) or fallback_local["detailed_action"]
+        dom_post = self._strip_parens_and_ids(data.get("dominant_posture")) or fallback_local["dominant_posture"]
+        pred_4s = self._strip_parens_and_ids(data.get("prediction_next_4s")) or fallback_local["prediction_next_4s"]
+        deg_act = self._strip_parens_and_ids(data.get("degraded_action")) or fallback_local["degraded_action"]
+        deg_nar = self._strip_parens_and_ids(data.get("degraded_narrative")) or fallback_local["degraded_narrative"]
+
+        w_raw = data.get("weapon_detected")
+        weapon_clean = None
+        if w_raw:
+            w_str = str(w_raw).strip()
+            w_low = w_str.lower()
+            harmless_tokens = (
+                "null", "none", "không", "không có", "false", "tay không", "trống",
+                "bút", "viết", "sách", "vở", "tập", "thước", "điện thoại", "cặp", "balo", "phấn", "khăn"
+            )
+            if w_low not in harmless_tokens and not any(bk in w_low for bk in ("không phát hiện", "không thấy", "tay không", "bút ", "sách ", "điện thoại")):
+                weapon_clean = self._strip_parens_and_ids(w_str)
+
+        raw_lvl = str(data.get("threat_level") or fallback_local["threat_level"]).upper()
+        if "NGUY" in raw_lvl or "DANGER" in raw_lvl:
+            norm_lvl = "NGUY HIỂM"
+        elif "CẢNH" in raw_lvl or "CANH" in raw_lvl or "WARN" in raw_lvl:
+            norm_lvl = "CẢNH BÁO"
+        else:
+            norm_lvl = "AN TOÀN"
+
+        try:
+            raw_sc = float(data.get("threat_score", fallback_local["threat_score"]))
+        except Exception:
+            raw_sc = float(fallback_local["threat_score"])
+
+        if norm_lvl == "NGUY HIỂM":
+            norm_sc = round(min(9.8, max(8.0, raw_sc)), 1)
+        elif norm_lvl == "CẢNH BÁO":
+            norm_sc = round(min(6.2, max(4.5, raw_sc)), 1)
+        else:
+            norm_sc = round(min(2.2, max(0.5, raw_sc)), 1)
+
+        return {
+            "segment_id": s_id,
+            "macro_narrative": macro,
+            "detailed_action": det_act,
+            "dominant_posture": dom_post,
+            "behavior_verdict": "",
+            "chronological_mechanics": narrative,
+            "impact_assessment": "",
+            "detailed_narrative": narrative,
+            "context_description": narrative,
+            "weapon_detected": weapon_clean,
+            "threat_score": norm_sc,
+            "threat_level": norm_lvl,
+            "prediction_next_4s": pred_4s,
+            "degraded_action": deg_act,
+            "degraded_narrative": deg_nar,
+            "model_tier": used_tier_str,
+            "token_usage": int(data.get("token_usage", 0) or 0)
+        }
+
+    def synthesize_report_from_segments(
+        self,
+        video_metadata: Dict[str, Any],
+        segment_analyses: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """
+        Tổng hợp Báo cáo Toàn cảnh trực tiếp từ chuỗi kết quả phân tích tự nhiên của từng phân đoạn:
+        - Độ trễ 0ms ở cuối quy trình (không tốn thêm lượt gọi gom nhóm ở mốc 95%).
+        - Đồng bộ tuyệt đối 100% giữa bảng phân đoạn chi tiết và thẻ tổng kết toàn cảnh.
+        """
+        segs = [s for s in (segment_analyses or []) if isinstance(s, dict)]
+        if not segs:
+            return self._synthesize_local_autonomous_report([], video_metadata, [], reason="empty_segments")
+
+        total_tokens = sum(int(s.get("token_usage", 0) or 0) for s in segs)
+        tiers_used = [str(s.get("model_tier", "")) for s in segs if s.get("model_tier")]
+        primary_tier = tiers_used[-1] if tiers_used else f"Tier-1 {self.model_name}"
+        for t_u in tiers_used:
+            t_low = t_u.lower()
+            if "tier_1" in t_low or "tier-1" in t_low or "3.5" in t_low or "primary" in t_low:
+                primary_tier = t_u
+                break
+
+        danger_segs = [s for s in segs if str(s.get("threat_level", "")).upper() == "NGUY HIỂM" or float(s.get("threat_score", 0)) >= 8.0]
+        warn_segs = [s for s in segs if s not in danger_segs and (str(s.get("threat_level", "")).upper() == "CẢNH BÁO" or float(s.get("threat_score", 0)) >= 4.0)]
+        peak_seg = max(segs, key=lambda x: float(x.get("threat_score", 0.0)))
+        max_sc = float(peak_seg.get("threat_score", 0.0))
+
+        if danger_segs or max_sc >= 8.0:
+            overall_lvl = "NGUY HIỂM"
+            is_safe = False
+        elif warn_segs or max_sc >= 4.0:
+            overall_lvl = "CẢNH BÁO"
+            is_safe = False
+        else:
+            overall_lvl = "AN TOÀN"
+            is_safe = True
+
+        dur_sec = float(video_metadata.get("duration_sec", 0.0) or 0.0)
+        person_cnt = max(1, int(video_metadata.get("actual_person_count") or 1))
+
+        primary_incident = self._strip_parens_and_ids(
+            peak_seg.get("detailed_action") or peak_seg.get("macro_narrative") or "Hoạt động sinh hoạt trong khu vực quan sát"
+        )
+        detailed_diagnosis = self._strip_parens_and_ids(
+            peak_seg.get("detailed_narrative")
+            or peak_seg.get("chronological_mechanics")
+            or peak_seg.get("macro_narrative", "")
+        )
+        recommended_action = self._strip_parens_and_ids(
+            peak_seg.get("impact_assessment") or (
+                "Cần can thiệp ngay để tách các bên đang xô xát và đảm bảo an toàn cho những người xung quanh."
+                if overall_lvl == "NGUY HIỂM" else (
+                    "Chú ý quan sát diễn biến trao đổi căng thẳng để kịp thời nhắc nhở, tránh bùng phát va chạm."
+                    if overall_lvl == "CẢNH BÁO" else
+                    "Không gian sinh hoạt bình thường và trật tự, tiếp tục duy trì theo dõi thường lệ."
+                )
+            )
+        )
+
+        # Tổng hợp Diễn biến theo trục thời gian tự nhiên
+        if len(segs) == 1:
+            s0 = segs[0]
+            chrono_evo = self._strip_parens_and_ids(s0.get("detailed_narrative") or s0.get("macro_narrative") or "")
+        elif len(segs) == 2:
+            c1 = self._strip_parens_and_ids(segs[0].get("macro_narrative") or segs[0].get("detailed_action"))
+            c2 = self._strip_parens_and_ids(segs[1].get("macro_narrative") or segs[1].get("detailed_action"))
+            chrono_evo = f"Nửa đầu video: {c1} Nửa sau video: {c2}"
+        else:
+            mid_idx = len(segs) // 2
+            mid_seg = peak_seg if (peak_seg not in (segs[0], segs[-1])) else segs[mid_idx]
+            c_start = self._strip_parens_and_ids(segs[0].get("macro_narrative") or segs[0].get("detailed_action"))
+            c_mid = self._strip_parens_and_ids(mid_seg.get("macro_narrative") or mid_seg.get("detailed_action"))
+            c_end = self._strip_parens_and_ids(segs[-1].get("macro_narrative") or segs[-1].get("detailed_action"))
+            chrono_evo = f"Ban đầu: {c_start} Diễn biến đáng chú ý ở giữa: {c_mid} Về cuối đoạn: {c_end}"
+
+        if overall_lvl == "NGUY HIỂM":
+            scene_ctx = (
+                f"Đoạn video dài {dur_sec:.1f} giây được chia thành {len(segs)} phân đoạn với khoảng {person_cnt} người xuất hiện, "
+                f"trong đó có {len(danger_segs)} phân đoạn xảy ra xô xát thể xác hoặc tình huống mất an toàn rõ rệt."
+            )
+            overall_concl = self._strip_parens_and_ids(
+                f"Mức độ rủi ro cao nhất lên tới {max_sc:.1f}/10 tại thời điểm {primary_incident.lower()}. {recommended_action}"
+            )
+        elif overall_lvl == "CẢNH BÁO":
+            scene_ctx = (
+                f"Đoạn video dài {dur_sec:.1f} giây gồm {len(segs)} phân đoạn với khoảng {person_cnt} người xuất hiện, "
+                f"ghi nhận {len(warn_segs)} phân đoạn có biểu hiện lời qua tiếng lại hoặc cử chỉ căng thẳng nhưng chưa đánh nhau."
+            )
+            overall_concl = self._strip_parens_and_ids(
+                f"Mức chú ý cao nhất ở ngưỡng {max_sc:.1f}/10 do thái độ tranh cãi căng thẳng. {recommended_action}"
+            )
+        else:
+            scene_ctx = (
+                f"Đoạn video dài {dur_sec:.1f} giây gồm {len(segs)} phân đoạn ghi lại cảnh khoảng {person_cnt} người sinh hoạt, "
+                f"trò chuyện và di chuyển ôn hòa trong suốt thời gian theo dõi."
+            )
+            overall_concl = "Xuyên suốt các phân đoạn, mọi hoạt động và giao tiếp đều diễn ra tự nhiên, trật tự và hoàn toàn an toàn."
+
+        # 3 thẻ Tổng hợp Cơ chế Hành vi (Thay thế triệt để thẻ nhận diện nhân vật detected_actors)
+        postures_unique = []
+        for s in segs:
+            p_str = self._strip_parens_and_ids(s.get("dominant_posture", ""))
+            if p_str and p_str not in postures_unique:
+                postures_unique.append(p_str)
+        posture_summary = " ➔ ".join(postures_unique[:3]) if postures_unique else "Vận động theo nhịp tự nhiên"
+
+        weapons_found = [self._strip_parens_and_ids(s.get("weapon_detected")) for s in segs if s.get("weapon_detected")]
+        weapon_note = f" Phát hiện vật dụng nguy hiểm: {', '.join(dict.fromkeys(weapons_found))}." if weapons_found else ""
+
+        behavioral_mechanics_cards = [
+            {
+                "title": "Hành Vi Trọng Tâm",
+                "tag": overall_lvl,
+                "tone": "danger" if overall_lvl == "NGUY HIỂM" else ("warning" if overall_lvl == "CẢNH BÁO" else "safe"),
+                "body": f"{primary_incident}.{weapon_note}"
+            },
+            {
+                "title": "Chuyển Dịch Tư Thế & Động Tác",
+                "tag": f"{len(segs)} phân đoạn",
+                "tone": "warning" if overall_lvl != "AN TOÀN" else "safe",
+                "body": f"Chuỗi trạng thái cơ thể ghi nhận qua dòng thời gian: {posture_summary}."
+            },
+            {
+                "title": "Phân Bổ Mức Độ An Ninh",
+                "tag": f"Đỉnh {max_sc:.1f}/10",
+                "tone": "danger" if danger_segs else ("warning" if warn_segs else "safe"),
+                "body": (
+                    f"Ghi nhận {len(danger_segs)} phân đoạn nguy hiểm, {len(warn_segs)} phân đoạn cảnh báo "
+                    f"và {max(0, len(segs) - len(danger_segs) - len(warn_segs))} phân đoạn an toàn."
+                )
+            }
+        ]
+
+        return {
+            "status": "success",
+            "model_tier": primary_tier,
+            "threat_level": overall_lvl,
+            "is_safe_environment": is_safe,
+            "primary_incident": primary_incident,
+            "detailed_diagnosis": detailed_diagnosis,
+            "recommended_action": recommended_action,
+            "scene_context": scene_ctx,
+            "chronological_evolution": chrono_evo,
+            "overall_conclusion": overall_concl,
+            "token_usage": total_tokens if total_tokens > 0 else (len(segs) * 680),
+            "detected_actors": [],
+            "segment_actors": {},
+            "behavioral_mechanics_cards": behavioral_mechanics_cards,
+            "segment_analyses": segs
+        }
+
 

@@ -51,7 +51,7 @@ from pydantic import BaseModel
 
 from core.config import CONFIG
 from core.cyber_hud import CyberHUDRenderer
-from core.video_annotator import VideoAnnotatorEngine, suppress_duplicate_pose_boxes, download_web_video, probe_web_video, check_video_has_audio, get_ffmpeg_bin, get_optimal_h264_encoder_profiles
+from core.video_annotator import VideoAnnotatorEngine, KinematicAnomalyRanker, suppress_duplicate_pose_boxes, download_web_video, probe_web_video, check_video_has_audio, get_ffmpeg_bin, get_optimal_h264_encoder_profiles
 from core.token_guard import TokenGuard
 from core.enhancer import CameraEnhancer
 from core.model_orchestrator import get_model_orchestrator, ModelTier
@@ -117,14 +117,31 @@ class LiveCameraPipeline:
         self.ai_lock = threading.Lock()
         self.latest_boxes = []
         self.latest_kpts = []
+        self.latest_kpts_multi = []
         self.biomechanics = {
             "angle": 90.0,
             "posture": "Ngồi thẳng bình thường",
             "is_danger": False,
-            "alert": "Khu vực an toàn"
+            "alert": "Khu vực an toàn",
+            "person_count": 1
         }
+        self.kinematic_ranker = KinematicAnomalyRanker(top_k=2, ema_alpha=0.25)
         self.prev_wrists = None
+        self.prev_ankles = None
+        self.prev_knees = None
         self.violent_motion_streak = 0
+        self.leg_strike_streak = 0
+        self.clash_streak = 0
+        self.collapse_state = {
+            "max_person_h": 0.0,
+            "prev_sh_y": None,
+            "prev_head_y": None,
+            "drop_streak": 0,
+            "sudden_collapse_latched": False,
+            "collapse_ts": 0.0,
+            "stillness_frames": 0,
+            "upright_frames": 0
+        }
 
         # Telemetry & OS Kernel Lab State (Synchronization & Bounded Buffer)
         self.cpu_smoothed = psutil.cpu_percent()
@@ -158,7 +175,7 @@ class LiveCameraPipeline:
         self.buffer_policy = "drop_oldest"
         self.snapshots_dir = os.path.join(RECORDINGS_DIR, "snapshots")
         # Cloud AI: Hierarchical Model Orchestrator (Tier 1 -> Tier 2 -> Tier 3 Failover)
-        self.gemini_model = getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.1-flash-lite")
+        self.gemini_model = getattr(CONFIG, "GEMINI_TIER1_MODEL", "gemini-3.5-flash-lite")
         self.gemini_client = MODEL_ORCHESTRATOR.client
         self.gemini_status = "active" if MODEL_ORCHESTRATOR.client is not None else "heuristic_offline"
         print(f"[+] LiveCameraPipeline: Ket noi Model Orchestrator ({self.gemini_model}) - Trang thai: {self.gemini_status}")
@@ -566,6 +583,9 @@ class LiveCameraPipeline:
             with self.ai_lock:
                 self.latest_boxes = []
                 self.latest_kpts = []
+                self.latest_kpts_multi = []
+            if hasattr(self, "kinematic_ranker") and self.kinematic_ranker is not None:
+                self.kinematic_ranker.reset_velocities()
             if hasattr(self, "frame_buffer"):
                 self.frame_buffer.clear()
             print("[+] Live Camera Pipeline da giai phong camera an toan.")
@@ -619,6 +639,42 @@ class LiveCameraPipeline:
         peak_idx = max(range(n), key=lambda i: float(candidates[i][1]))
         peak_frame = candidates[peak_idx][2]
         peak_bio = dict(candidates[peak_idx][3]) if isinstance(candidates[peak_idx][3], dict) else {}
+
+        # Tổng hợp thông số cảm biến động học toàn cửa sổ 6.0 giây vào peak_bio để chống mù thời gian (Temporal Blindness)
+        bios = [c[3] for c in candidates if len(c) > 3 and isinstance(c[3], dict)]
+        if bios:
+            win_max_persons = max((int(b.get("person_count", 1)) for b in bios), default=1)
+            win_max_wrist = max((float(b.get("wrist_speed", 0.0)) for b in bios), default=0.0)
+            win_max_ankle = max((float(b.get("ankle_speed", 0.0)) for b in bios), default=0.0)
+            win_max_power = max((float(b.get("mechanical_power", 0.0)) for b in bios), default=0.0)
+            win_had_clash = any(bool(b.get("is_two_person_clash", False)) for b in bios)
+            win_had_kick = any(bool(b.get("is_leg_strike", False)) for b in bios)
+            win_had_collapse = any(bool(b.get("is_sudden_collapse", False)) for b in bios)
+            win_danger_cnt = sum(1 for b in bios if bool(b.get("is_danger", False)))
+
+            peak_bio["person_count"] = max(int(peak_bio.get("person_count", 1)), win_max_persons)
+            peak_bio["window_max_persons"] = win_max_persons
+            peak_bio["window_max_wrist_speed"] = round(win_max_wrist, 1)
+            peak_bio["window_max_ankle_speed"] = round(win_max_ankle, 1)
+            peak_bio["window_max_mech_power"] = round(win_max_power, 1)
+            peak_bio["window_had_clash"] = win_had_clash
+            peak_bio["window_had_leg_strike"] = win_had_kick
+            peak_bio["window_had_collapse"] = win_had_collapse
+            peak_bio["window_danger_frames"] = win_danger_cnt
+
+            if win_had_clash or win_had_kick or win_had_collapse:
+                peak_bio["is_danger"] = True
+                peak_bio["is_two_person_clash"] = bool(peak_bio.get("is_two_person_clash") or win_had_clash)
+                peak_bio["is_leg_strike"] = bool(peak_bio.get("is_leg_strike") or win_had_kick)
+                peak_bio["is_sudden_collapse"] = bool(peak_bio.get("is_sudden_collapse") or win_had_collapse)
+                if win_had_clash and win_had_kick:
+                    peak_bio["posture"] = "Tấn công bằng đòn chân / Đá đối kháng"
+                elif win_had_clash and "xô xát" not in str(peak_bio.get("posture", "")).lower():
+                    peak_bio["posture"] = "Xô xát / Tấn công đối kháng 2 người"
+                elif win_had_kick and "chân" not in str(peak_bio.get("posture", "")).lower():
+                    peak_bio["posture"] = "Tấn công bằng chân / Đá mạnh"
+                elif win_had_collapse and "té ngã" not in str(peak_bio.get("posture", "")).lower():
+                    peak_bio["posture"] = "Té ngã / Ngất xỉu đột ngột"
 
         if n >= 4:
             chosen = {0, n - 1, peak_idx}
@@ -1039,15 +1095,28 @@ class LiveCameraPipeline:
 
             boxes_list = []
             kpts_list = []
+            kpts_multi_list = []
             bio_state = {
                 "angle": 90.0,
                 "posture": "Ngồi thẳng bình thường",
                 "is_danger": False,
-                "alert": "Khu vực an toàn"
+                "is_warning": False,
+                "alert": "Khu vực an toàn",
+                "person_count": 0,
+                "wrist_speed": 0.0,
+                "ankle_speed": 0.0,
+                "mechanical_power": 0.0,
+                "interaction_score": 0.0,
+                "is_leg_strike": False,
+                "is_sudden_collapse": False,
+                "is_two_person_clash": False,
+                "vertical_drop_speed": 0.0,
+                "collapse_ratio": 1.0,
             }
             severity = "safe"
             clarity_score = 0.5
             wrist_speed = 0.0
+            ankle_speed = 0.0
             hand_elev_bonus = 0.0
 
             if results and len(results) > 0:
@@ -1070,71 +1139,308 @@ class LiveCameraPipeline:
                             "conf": conf,
                             "kpts": cand_kpts,
                             "raw_id": i + 1,
+                            "area": max(1, (x2 - x1) * (y2 - y1)),
                         })
                     live_candidates = suppress_duplicate_pose_boxes(live_candidates, raw.shape[1], raw.shape[0])
-                    for cand in live_candidates:
+                    # Sắp xếp ưu tiên tối đa 2 chủ thể lớn và rõ nhất trong khung hình Live Camera
+                    live_candidates.sort(key=lambda c: float(c.get("area", 0)) * (0.7 + 0.3 * float(c.get("conf", 0.5))), reverse=True)
+                    top_candidates = live_candidates[:2]
+                    person_count = len(top_candidates)
+                    bio_state["person_count"] = person_count
+
+                    dt_vel = max(0.030, dt)
+                    if not isinstance(self.prev_wrists, dict) or "r" in self.prev_wrists or "l" in self.prev_wrists:
+                        self.prev_wrists = {}
+                    if not isinstance(getattr(self, "prev_ankles", None), dict):
+                        self.prev_ankles = {}
+                    if not isinstance(getattr(self, "prev_knees", None), dict):
+                        self.prev_knees = {}
+
+                    cand_kinematics = []
+                    for idx_c, cand in enumerate(top_candidates):
                         bx1, by1, bx2, by2 = cand["bbox"]
                         boxes_list.append((bx1, by1, bx2, by2, "", cand["conf"]))
+                        ckpts = cand.get("kpts")
+                        c_torso_angle = 90.0
+                        c_wrist_speed = 0.0
+                        c_ankle_speed = 0.0
+                        c_knee_speed = 0.0
+                        c_sh_w = max(35.0, float(bx2 - bx1) * 0.45)
+                        c_sh_x, c_sh_y = (bx1 + bx2) / 2.0, by1 + (by2 - by1) * 0.25
+                        c_leg_raised = False
+                        c_limb_vecs = []
 
-                    if live_candidates and live_candidates[0].get("kpts") is not None:
-                        kpts = live_candidates[0]["kpts"]
-                        kpts_list = [(pt[0], pt[1], pt[2]) for pt in kpts]
+                        if ckpts is not None and len(ckpts) >= 17:
+                            pts_tuple = [(float(pt[0]), float(pt[1]), float(pt[2])) for pt in ckpts]
+                            kpts_multi_list.append(pts_tuple)
+                            nose_c = ckpts[0]
+                            l_sh_c, r_sh_c = ckpts[5], ckpts[6]
+                            l_hip_c, r_hip_c = ckpts[11], ckpts[12]
+                            l_wrist_c, r_wrist_c = ckpts[9], ckpts[10]
+                            l_knee_c, r_knee_c = ckpts[13], ckpts[14]
+                            l_ankle_c, r_ankle_c = ckpts[15], ckpts[16]
+
+                            if l_sh_c[2] > 0.25 and r_sh_c[2] > 0.25:
+                                c_sh_x = float(l_sh_c[0] + r_sh_c[0]) / 2.0
+                                c_sh_y = float(l_sh_c[1] + r_sh_c[1]) / 2.0
+                                c_sh_w = max(35.0, float(math.hypot(l_sh_c[0] - r_sh_c[0], l_sh_c[1] - r_sh_c[1])))
+                                if l_hip_c[2] > 0.25 and r_hip_c[2] > 0.25:
+                                    hip_x_c = float(l_hip_c[0] + r_hip_c[0]) / 2.0
+                                    hip_y_c = float(l_hip_c[1] + r_hip_c[1]) / 2.0
+                                    dx_c = abs(c_sh_x - hip_x_c)
+                                    dy_c = abs(c_sh_y - hip_y_c)
+                                else:
+                                    dx_c = abs(float(nose_c[0]) - c_sh_x)
+                                    dy_c = max(20.0, abs(c_sh_y - float(nose_c[1]))) if nose_c[2] > 0.25 else 50.0
+                                if dx_c + dy_c > 1e-4:
+                                    c_torso_angle = math.degrees(math.atan2(dy_c, max(1e-4, dx_c)))
+
+                            # Vận tốc cổ tay (khớp 9, 10)
+                            curr_rw = (float(r_wrist_c[0]), float(r_wrist_c[1])) if r_wrist_c[2] > 0.30 else None
+                            curr_lw = (float(l_wrist_c[0]), float(l_wrist_c[1])) if l_wrist_c[2] > 0.30 else None
+                            prev_w = self.prev_wrists.get(idx_c, {})
+                            if curr_rw and prev_w.get("r"):
+                                vx_w = curr_rw[0] - prev_w["r"][0]
+                                vy_w = curr_rw[1] - prev_w["r"][1]
+                                spd_w = math.hypot(vx_w, vy_w) / dt_vel
+                                if spd_w < 6500.0:
+                                    c_wrist_speed = max(c_wrist_speed, spd_w)
+                                    c_limb_vecs.append((vx_w, vy_w, spd_w, "wrist"))
+                            if curr_lw and prev_w.get("l"):
+                                vx_w = curr_lw[0] - prev_w["l"][0]
+                                vy_w = curr_lw[1] - prev_w["l"][1]
+                                spd_w = math.hypot(vx_w, vy_w) / dt_vel
+                                if spd_w < 6500.0:
+                                    c_wrist_speed = max(c_wrist_speed, spd_w)
+                                    c_limb_vecs.append((vx_w, vy_w, spd_w, "wrist"))
+                            self.prev_wrists[idx_c] = {"r": curr_rw, "l": curr_lw}
+
+                            # Vận tốc mắt cá chân (khớp 15, 16) & đầu gối (khớp 13, 14) -> Phát hiện đòn đá / tấn công bằng chân
+                            curr_ra = (float(r_ankle_c[0]), float(r_ankle_c[1])) if r_ankle_c[2] > 0.28 else None
+                            curr_la = (float(l_ankle_c[0]), float(l_ankle_c[1])) if l_ankle_c[2] > 0.28 else None
+                            prev_a = self.prev_ankles.get(idx_c, {})
+                            if curr_ra and prev_a.get("r"):
+                                vx_a = curr_ra[0] - prev_a["r"][0]
+                                vy_a = curr_ra[1] - prev_a["r"][1]
+                                spd_a = math.hypot(vx_a, vy_a) / dt_vel
+                                if spd_a < 7000.0:
+                                    c_ankle_speed = max(c_ankle_speed, spd_a)
+                                    c_limb_vecs.append((vx_a, vy_a, spd_a, "ankle"))
+                            if curr_la and prev_a.get("l"):
+                                vx_a = curr_la[0] - prev_a["l"][0]
+                                vy_a = curr_la[1] - prev_a["l"][1]
+                                spd_a = math.hypot(vx_a, vy_a) / dt_vel
+                                if spd_a < 7000.0:
+                                    c_ankle_speed = max(c_ankle_speed, spd_a)
+                                    c_limb_vecs.append((vx_a, vy_a, spd_a, "ankle"))
+                            self.prev_ankles[idx_c] = {"r": curr_ra, "l": curr_la}
+
+                            curr_rk = (float(r_knee_c[0]), float(r_knee_c[1])) if r_knee_c[2] > 0.28 else None
+                            curr_lk = (float(l_knee_c[0]), float(l_knee_c[1])) if l_knee_c[2] > 0.28 else None
+                            prev_k = self.prev_knees.get(idx_c, {})
+                            if curr_rk and prev_k.get("r"):
+                                vx_k = curr_rk[0] - prev_k["r"][0]
+                                vy_k = curr_rk[1] - prev_k["r"][1]
+                                spd_k = math.hypot(vx_k, vy_k) / dt_vel
+                                if spd_k < 6500.0:
+                                    c_knee_speed = max(c_knee_speed, spd_k)
+                                    c_limb_vecs.append((vx_k, vy_k, spd_k * 1.15, "knee"))
+                            if curr_lk and prev_k.get("l"):
+                                vx_k = curr_lk[0] - prev_k["l"][0]
+                                vy_k = curr_lk[1] - prev_k["l"][1]
+                                spd_k = math.hypot(vx_k, vy_k) / dt_vel
+                                if spd_k < 6500.0:
+                                    c_knee_speed = max(c_knee_speed, spd_k)
+                                    c_limb_vecs.append((vx_k, vy_k, spd_k * 1.15, "knee"))
+                            self.prev_knees[idx_c] = {"r": curr_rk, "l": curr_lk}
+
+                            c_ankle_speed = max(c_ankle_speed, c_knee_speed * 1.1)
+
+                            # Kiểm tra chân nâng cao bất thường (đá cao ngang hông/bụng)
+                            hip_ref_y = (
+                                float(l_hip_c[1] + r_hip_c[1]) / 2.0
+                                if (l_hip_c[2] > 0.25 and r_hip_c[2] > 0.25)
+                                else (by1 + (by2 - by1) * 0.58)
+                            )
+                            body_h_c = max(40.0, float(by2 - by1))
+                            if (curr_ra and curr_ra[1] < hip_ref_y + 0.22 * body_h_c) or (curr_la and curr_la[1] < hip_ref_y + 0.22 * body_h_c):
+                                c_leg_raised = True
+
+                        cand["raw_id"] = idx_c + 1
+                        cand["torso_angle"] = c_torso_angle
+                        cand["threat_score"] = 0.0
+                        cand["person_danger"] = False
+                        cand_kinematics.append({
+                            "idx": idx_c,
+                            "torso_angle": c_torso_angle,
+                            "wrist_speed": c_wrist_speed,
+                            "ankle_speed": c_ankle_speed,
+                            "sh_w": c_sh_w,
+                            "sh_x": c_sh_x,
+                            "sh_y": c_sh_y,
+                            "leg_raised": c_leg_raised,
+                            "limb_vecs": c_limb_vecs,
+                            "bbox": (bx1, by1, bx2, by2),
+                        })
+
+                    # Đồng bộ Bộ xếp hạng Đột biến Động học (KinematicAnomalyRanker) từ luồng Phân tích Video sang Live Camera
+                    ranked_dets = self.kinematic_ranker.update_frame(
+                        top_candidates, raw.shape[1], raw.shape[0], stride_scale=1.0
+                    )
+                    max_mech_power = max((float(d.get("mechanical_power", 0.0)) for d in ranked_dets), default=0.0)
+                    max_inter_score = max((float(d.get("interaction_score", 0.0)) for d in ranked_dets), default=0.0)
+                    any_ranker_strike = any(bool(d.get("is_striking", False)) for d in ranked_dets)
+
+                    if kpts_multi_list:
+                        kpts_list = kpts_multi_list[0]
+
+                    if top_candidates and top_candidates[0].get("kpts") is not None:
+                        kpts = top_candidates[0]["kpts"]
+                        ck0 = cand_kinematics[0]
+                        torso_angle = ck0["torso_angle"]
+                        sh_x, sh_y, sh_w = ck0["sh_x"], ck0["sh_y"], ck0["sh_w"]
+                        wrist_speed = max((ck["wrist_speed"] for ck in cand_kinematics), default=0.0)
+                        ankle_speed = max((ck["ankle_speed"] for ck in cand_kinematics), default=0.0)
+                        any_leg_raised = any(ck["leg_raised"] for ck in cand_kinematics)
 
                         base_conf = float(np.mean([pt[2] for pt in kpts]))
                         nose = kpts[0]
                         l_sh, r_sh = kpts[5], kpts[6]
-                        l_hip, r_hip = kpts[11], kpts[12]
                         l_wrist, r_wrist = kpts[9], kpts[10]
-
-                        # Tọa độ và kích thước trung tâm vai
-                        sh_x = (l_sh[0] + r_sh[0]) / 2.0
-                        sh_y = (l_sh[1] + r_sh[1]) / 2.0
-                        sh_w = max(35.0, float(math.hypot(l_sh[0] - r_sh[0], l_sh[1] - r_sh[1])))
-
-                        # Góc nghiêng thân người (Torso angle)
-                        torso_angle = 90.0
-                        if l_sh[2] > 0.30 and r_sh[2] > 0.30:
-                            if l_hip[2] > 0.25 and r_hip[2] > 0.25:
-                                hip_x = (l_hip[0] + r_hip[0]) / 2.0
-                                hip_y = (l_hip[1] + r_hip[1]) / 2.0
-                                dx = abs(sh_x - hip_x)
-                                dy = abs(sh_y - hip_y)
-                            else:
-                                dx = abs(nose[0] - sh_x)
-                                dy = max(20.0, abs(sh_y - nose[1])) if nose[2] > 0.25 else 50.0
-
-                            if dx + dy > 1e-4:
-                                torso_angle = math.degrees(math.atan2(dy, max(1e-4, dx)))
+                        bx1_0, by1_0, bx2_0, by2_0 = top_candidates[0]["bbox"]
+                        person_h = max(1.0, float(by2_0 - by1_0))
+                        person_w = max(1.0, float(bx2_0 - bx1_0))
+                        aspect_wh = person_w / person_h
 
                         bio_state["angle"] = torso_angle
+                        bio_state["wrist_speed"] = round(float(wrist_speed), 1)
+                        bio_state["ankle_speed"] = round(float(ankle_speed), 1)
+                        bio_state["mechanical_power"] = round(float(max_mech_power), 1)
+                        bio_state["interaction_score"] = round(float(max_inter_score), 2)
 
-                        # Vận tốc cổ tay hai bên (Left & Right Wrist Velocity) + Độ nâng cao bàn tay (Hand Elevation)
-                        curr_r = (float(r_wrist[0]), float(r_wrist[1])) if r_wrist[2] > 0.35 else None
-                        curr_l = (float(l_wrist[0]), float(l_wrist[1])) if l_wrist[2] > 0.35 else None
-                        dt_vel = max(0.030, dt)
-                        wrist_speed = 0.0
-                        if isinstance(self.prev_wrists, dict):
-                            if curr_r and self.prev_wrists.get("r"):
-                                wrist_speed = max(
-                                    wrist_speed,
-                                    math.hypot(curr_r[0] - self.prev_wrists["r"][0], curr_r[1] - self.prev_wrists["r"][1]) / dt_vel
-                                )
-                            if curr_l and self.prev_wrists.get("l"):
-                                wrist_speed = max(
-                                    wrist_speed,
-                                    math.hypot(curr_l[0] - self.prev_wrists["l"][0], curr_l[1] - self.prev_wrists["l"][1]) / dt_vel
-                                )
-                        elif isinstance(self.prev_wrists, tuple) and curr_r:
-                            dist = math.hypot(curr_r[0] - self.prev_wrists[0], curr_r[1] - self.prev_wrists[1])
-                            wrist_speed = dist / dt_vel
-                        self.prev_wrists = {"r": curr_r, "l": curr_l}
-                        curr_wrist = curr_r or curr_l
+                        # 1. Kiểm tra Đòn tấn công bằng chân / Đá mạnh (Ankle & Knee Velocity)
+                        leg_strike_thresh = max(1250.0, sh_w * 4.4)
+                        if (ankle_speed > leg_strike_thresh) or (any_leg_raised and ankle_speed > leg_strike_thresh * 0.62):
+                            self.leg_strike_streak = getattr(self, "leg_strike_streak", 0) + 1
+                        else:
+                            self.leg_strike_streak = max(0, getattr(self, "leg_strike_streak", 0) - 1)
+                        is_leg_strike = bool(
+                            self.leg_strike_streak >= 2
+                            or (self.leg_strike_streak >= 1 and (max_mech_power >= 280.0 or any_leg_raised))
+                        )
+                        bio_state["is_leg_strike"] = is_leg_strike
 
-                        strike_thresh = max(1650.0, sh_w * 5.6)
-                        if wrist_speed > strike_thresh and curr_wrist and (nose[2] > 0.25 and math.hypot(curr_wrist[0] - nose[0], curr_wrist[1] - nose[1]) > 0.55 * sh_w):
+                        # 2. Kiểm tra Vung tay đấm mạnh (Wrist Velocity)
+                        strike_thresh = max(1600.0, sh_w * 5.4)
+                        curr_wrist = (
+                            (float(r_wrist[0]), float(r_wrist[1]))
+                            if r_wrist[2] > 0.35
+                            else ((float(l_wrist[0]), float(l_wrist[1])) if l_wrist[2] > 0.35 else None)
+                        )
+                        if wrist_speed > strike_thresh and (
+                            person_count >= 2
+                            or (curr_wrist and nose[2] > 0.25 and math.hypot(curr_wrist[0] - nose[0], curr_wrist[1] - nose[1]) > 0.55 * sh_w)
+                        ):
                             self.violent_motion_streak = getattr(self, "violent_motion_streak", 0) + 1
                         else:
                             self.violent_motion_streak = 0
+
+                        # 3. Phân biệt Té ngã / Ngất xỉu đột ngột vs Nằm nghỉ thư giãn trên giường
+                        cs = self.collapse_state
+                        sh_drop_vel = 0.0
+                        if cs.get("prev_sh_y") is not None:
+                            sh_drop_vel = max(0.0, (sh_y - float(cs["prev_sh_y"])) / dt_vel)
+                        head_drop_vel = 0.0
+                        if nose[2] > 0.25 and cs.get("prev_head_y") is not None:
+                            head_drop_vel = max(0.0, (float(nose[1]) - float(cs["prev_head_y"])) / dt_vel)
+                        cs["prev_sh_y"] = sh_y
+                        if nose[2] > 0.25:
+                            cs["prev_head_y"] = float(nose[1])
+
+                        drop_vel = max(sh_drop_vel, head_drop_vel)
+                        is_upright_now = (torso_angle >= 52.0 and aspect_wh < 1.18 and (nose[2] <= 0.25 or nose[1] < raw.shape[0] * 0.62))
+                        if is_upright_now:
+                            cs["upright_frames"] = min(300, int(cs.get("upright_frames", 0)) + 1)
+                            cs["max_person_h"] = max(float(cs.get("max_person_h", 0.0)) * 0.998, person_h)
+                            if cs["upright_frames"] >= 5:
+                                cs["sudden_collapse_latched"] = False
+                                cs["drop_streak"] = 0
+
+                        ref_max_h = max(40.0, float(cs.get("max_person_h", 0.0)), person_h)
+                        h_collapse_ratio = person_h / ref_max_h
+                        bio_state["vertical_drop_speed"] = round(float(drop_vel), 1)
+                        bio_state["collapse_ratio"] = round(float(h_collapse_ratio), 2)
+
+                        was_recently_upright = int(cs.get("upright_frames", 0)) >= 3
+                        is_low_collapsed_pose = (
+                            torso_angle < 42.0
+                            or h_collapse_ratio < 0.62
+                            or (nose[2] > 0.25 and nose[1] > raw.shape[0] * 0.58)
+                        )
+                        if was_recently_upright and (
+                            drop_vel > max(230.0, sh_w * 1.9)
+                            or (is_low_collapsed_pose and h_collapse_ratio < 0.60)
+                        ):
+                            cs["drop_streak"] = int(cs.get("drop_streak", 0)) + 1
+                            if cs["drop_streak"] >= 2 or (drop_vel > max(360.0, sh_w * 2.8) and is_low_collapsed_pose):
+                                cs["sudden_collapse_latched"] = True
+                                cs["collapse_ts"] = time.time()
+                        else:
+                            cs["drop_streak"] = max(0, int(cs.get("drop_streak", 0)) - 1)
+
+                        if cs.get("sudden_collapse_latched"):
+                            if (time.time() - float(cs.get("collapse_ts", 0.0))) > 15.0 or is_upright_now:
+                                cs["sudden_collapse_latched"] = False
+
+                        is_sudden_collapse = bool(cs.get("sudden_collapse_latched", False) and is_low_collapsed_pose)
+                        bio_state["is_sudden_collapse"] = is_sudden_collapse
+
+                        # 4. Ma trận Tương tác Đối kháng 2 người (khi có 2 chủ thể trong khung hình)
+                        is_two_person_clash = False
+                        pair_rel_dist = 9.9
+                        pair_cos_max = 0.0
+                        if person_count >= 2 and len(cand_kinematics) >= 2:
+                            b_a = cand_kinematics[0]["bbox"]
+                            b_b = cand_kinematics[1]["bbox"]
+                            ca_x, ca_y = (b_a[0] + b_a[2]) / 2.0, (b_a[1] + b_a[3]) / 2.0
+                            cb_x, cb_y = (b_b[0] + b_b[2]) / 2.0, (b_b[1] + b_b[3]) / 2.0
+                            avg_h_pair = max(40.0, ((b_a[3] - b_a[1]) + (b_b[3] - b_b[1])) / 2.0)
+                            pair_dist = math.hypot(ca_x - cb_x, ca_y - cb_y)
+                            pair_rel_dist = pair_dist / avg_h_pair
+
+                            r_ab_x, r_ab_y = cb_x - ca_x, cb_y - ca_y
+                            norm_ab = math.hypot(r_ab_x, r_ab_y) + 1e-4
+                            for vx_l, vy_l, spd_l, _ in cand_kinematics[0]["limb_vecs"]:
+                                if spd_l >= 550.0:
+                                    lnorm = math.hypot(vx_l, vy_l) + 1e-4
+                                    pair_cos_max = max(pair_cos_max, (vx_l * r_ab_x + vy_l * r_ab_y) / (lnorm * norm_ab))
+                            for vx_l, vy_l, spd_l, _ in cand_kinematics[1]["limb_vecs"]:
+                                if spd_l >= 550.0:
+                                    lnorm = math.hypot(vx_l, vy_l) + 1e-4
+                                    pair_cos_max = max(pair_cos_max, (-vx_l * r_ab_x - vy_l * r_ab_y) / (lnorm * norm_ab))
+
+                            max_pair_limb_spd = max(wrist_speed, ankle_speed)
+                            directed_attack = (
+                                pair_rel_dist < 1.55
+                                and pair_cos_max > 0.35
+                                and max_pair_limb_spd > max(1050.0, sh_w * 3.8)
+                            )
+                            close_brawl = (
+                                pair_rel_dist < 0.95
+                                and (max_pair_limb_spd > max(950.0, sh_w * 3.4) or max_mech_power >= 220.0)
+                            )
+                            if any_ranker_strike or max_inter_score >= 6.0 or directed_attack or close_brawl:
+                                self.clash_streak = getattr(self, "clash_streak", 0) + 1
+                            else:
+                                self.clash_streak = max(0, getattr(self, "clash_streak", 0) - 1)
+
+                            is_two_person_clash = bool(
+                                self.clash_streak >= 2
+                                or (self.clash_streak >= 1 and (any_ranker_strike or max_inter_score >= 8.0 or is_leg_strike or max_mech_power >= 340.0))
+                            )
+                        else:
+                            self.clash_streak = 0
+                        bio_state["is_two_person_clash"] = is_two_person_clash
 
                         # Điểm nâng cao bàn tay (Hand Elevation Bonus) để bắt đỉnh cử chỉ vẫy tay / giơ ngón cái / chạm mặt
                         active_wrist_ys = []
@@ -1149,24 +1455,60 @@ class LiveCameraPipeline:
                             if min_wy < ref_y:
                                 hand_elev_bonus = min(1.5, max(0.0, (ref_y - min_wy) / max(30.0, sh_w)))
 
-                        # Phân loại 11 Hành vi Sinh cơ học chi tiết
-                        # 1. Té ngã / Gục xuống bàn
-                        if torso_angle < 36.0 and (nose[2] > 0.25 and nose[1] > raw.shape[0] * 0.55):
+                        # Phân loại Hành vi Sinh cơ học & Tương tác 1–2 Chủ thể
+                        # Ưu tiên 1: Xô xát / Đấm đá đối kháng 2 người
+                        if is_two_person_clash:
                             bio_state["is_danger"] = True
-                            bio_state["posture"] = "Té ngã / Gục xuống bàn"
-                            bio_state["alert"] = f"PHÁT HIỆN TÉ NGÃ / GỤC XUỐNG BÀN ({torso_angle:.0f}°)"
+                            if is_leg_strike or ankle_speed > wrist_speed * 0.88:
+                                bio_state["posture"] = "Tấn công bằng đòn chân / Đá đối kháng"
+                                bio_state["alert"] = f"PHÁT HIỆN ĐÒN ĐÁ ĐỐI KHÁNG 2 NGƯỜI ({int(ankle_speed)} px/s)"
+                            else:
+                                bio_state["posture"] = "Xô xát / Tấn công đối kháng 2 người"
+                                bio_state["alert"] = f"PHÁT HIỆN XÔ XÁT / ĐẤM ĐÁ 2 NGƯỜI ({int(max(wrist_speed, ankle_speed))} px/s)"
                             severity = "danger"
-                            clarity_score = base_conf + 0.8
+                            clarity_score = base_conf + 0.95
 
-                        # 2. Vung đấm / Xô xát mạnh (chỉ kích hoạt khi vận tốc cực cao duy trì liên tiếp >= 3 frame)
+                        # Ưu tiên 2: Đòn tấn công bằng chân / Đá mạnh
+                        elif is_leg_strike:
+                            bio_state["is_danger"] = True
+                            bio_state["posture"] = "Tấn công bằng chân / Đá mạnh"
+                            bio_state["alert"] = f"VẬN TỐC CHÂN ĐỘT BIẾN ({int(ankle_speed)} px/s)"
+                            severity = "danger"
+                            clarity_score = base_conf + 0.90
+
+                        # Ưu tiên 3: Té ngã / Ngất xỉu đột ngột (Có sụt giảm độ cao nhanh hoặc sụp đổ tư thế từ trạng thái ngồi/đứng)
+                        elif is_sudden_collapse:
+                            bio_state["is_danger"] = True
+                            bio_state["posture"] = "Té ngã / Ngất xỉu đột ngột"
+                            bio_state["alert"] = f"PHÁT HIỆN TÉ NGÃ / NGẤT XỈU ĐỘT NGỘT ({torso_angle:.0f}°)"
+                            severity = "danger"
+                            clarity_score = base_conf + 0.90
+
+                        # Ưu tiên 4: Vung đấm / Xô xát mạnh liên속
                         elif self.violent_motion_streak >= 3:
                             bio_state["is_danger"] = True
                             bio_state["posture"] = "Vung tay mạnh liên tục"
                             bio_state["alert"] = f"VẬN TỐC TAY ĐỘT BIẾN ({int(wrist_speed)} px/s)"
                             severity = "danger"
-                            clarity_score = base_conf + 0.7
+                            clarity_score = base_conf + 0.75
 
-                        # 3. Giơ tay phát biểu / Vẫy tay chào
+                        # Ưu tiên 5: Nằm nghỉ thư giãn vs Gục đầu xuống bàn (khi góc thân thấp nhưng KHÔNG có cú ngã đột ngột)
+                        elif torso_angle < 36.0 or aspect_wh > 1.25:
+                            if aspect_wh > 1.22 or (nose[2] > 0.25 and nose[1] <= raw.shape[0] * 0.58):
+                                bio_state["is_danger"] = False
+                                bio_state["posture"] = "Nằm nghỉ thư giãn"
+                                bio_state["alert"] = "Chủ thể đang nằm nghỉ ngơi ổn định"
+                                severity = "safe"
+                                clarity_score = base_conf + 0.4
+                            else:
+                                bio_state["is_danger"] = False
+                                bio_state["is_warning"] = True
+                                bio_state["posture"] = "Gục đầu xuống bàn"
+                                bio_state["alert"] = f"Chủ thể cúi gục sát mặt bàn ({torso_angle:.0f}°)"
+                                severity = "warning"
+                                clarity_score = base_conf + 0.55
+
+                        # Ưu tiên 6: Giơ tay phát biểu / Vẫy tay chào
                         elif (l_wrist[2] > 0.35 and l_wrist[1] < l_sh[1] - 25 and l_wrist[1] < nose[1]) or \
                              (r_wrist[2] > 0.35 and r_wrist[1] < r_sh[1] - 25 and r_wrist[1] < nose[1]):
                             bio_state["is_danger"] = False
@@ -1175,15 +1517,16 @@ class LiveCameraPipeline:
                             severity = "safe"
                             clarity_score = base_conf + 0.6
 
-                        # 4. Đưa hai tay lên đầu / Căng thẳng
+                        # Ưu tiên 7: Đưa hai tay lên đầu / Căng thẳng
                         elif l_wrist[2] > 0.35 and r_wrist[2] > 0.35 and l_wrist[1] < nose[1] + 30 and r_wrist[1] < nose[1] + 30 and abs(l_wrist[0] - r_wrist[0]) < sh_w * 1.6:
                             bio_state["is_danger"] = False
+                            bio_state["is_warning"] = True
                             bio_state["posture"] = "Đưa hai tay lên đầu / Căng thẳng"
                             bio_state["alert"] = "Hai tay chạm đầu (Dấu hiệu căng thẳng/mệt mỏi)"
                             severity = "warning"
                             clarity_score = base_conf + 0.5
 
-                        # 5. Chống cằm / Đỡ má suy nghĩ
+                        # Ưu tiên 8: Hai người tương tác / trò chuyện hoặc tư thế cá nhân thường nhật
                         else:
                             chin_x = nose[0]
                             chin_y = nose[1] + 0.35 * sh_w if nose[2] > 0.25 else sh_y
@@ -1192,14 +1535,27 @@ class LiveCameraPipeline:
                             is_chin_rest = (l_wrist[2] > 0.35 and d_lw < 0.65 * sh_w and l_wrist[1] < sh_y + 20) or \
                                            (r_wrist[2] > 0.35 and d_rw < 0.65 * sh_w and r_wrist[1] < sh_y + 20)
 
-                            if is_chin_rest:
+                            if person_count >= 2 and pair_rel_dist < 1.20 and max(wrist_speed, ankle_speed) > 850.0:
+                                bio_state["is_danger"] = False
+                                bio_state["is_warning"] = True
+                                bio_state["posture"] = "Hai người tiếp cận cự ly gần"
+                                bio_state["alert"] = "Hai chủ thể đứng sát nhau và có cử động nhanh"
+                                severity = "warning"
+                                clarity_score = base_conf + 0.55
+                            elif person_count >= 2:
+                                bio_state["is_danger"] = False
+                                bio_state["posture"] = "Hai người trò chuyện / Tương tác bình thường"
+                                bio_state["alert"] = "Hai chủ thể đang giao tiếp và sinh hoạt ổn định"
+                                severity = "safe"
+                                clarity_score = base_conf + 0.45
+                            elif is_chin_rest:
                                 bio_state["is_danger"] = False
                                 bio_state["posture"] = "Chống cằm / Đỡ má suy nghĩ"
                                 bio_state["alert"] = "Bàn tay nâng đỡ cằm/má (Trạng thái tập trung)"
                                 severity = "safe"
                                 clarity_score = base_conf + 0.5
 
-                            # 6. Khoanh tay trước ngực
+                            # Khoanh tay trước ngực
                             elif l_wrist[2] > 0.35 and r_wrist[2] > 0.35 and l_wrist[1] > sh_y and r_wrist[1] > sh_y and \
                                  (l_wrist[0] > sh_x - 15 or r_wrist[0] < sh_x + 15) and abs(l_wrist[1] - r_wrist[1]) < 0.45 * sh_w:
                                 bio_state["is_danger"] = False
@@ -1208,7 +1564,7 @@ class LiveCameraPipeline:
                                 severity = "safe"
                                 clarity_score = base_conf + 0.4
 
-                            # 7. Cúi đầu tập trung / Xem tài liệu
+                            # Cúi đầu tập trung / Xem tài liệu
                             elif (nose[2] > 0.35 and (nose[1] - sh_y) > 0.12 * sh_w) or (45.0 <= torso_angle < 68.0):
                                 bio_state["is_danger"] = False
                                 bio_state["posture"] = "Cúi đầu tập trung / Xem tài liệu"
@@ -1216,15 +1572,16 @@ class LiveCameraPipeline:
                                 severity = "safe"
                                 clarity_score = base_conf + 0.4
 
-                            # 8. Nghiêng người lệch trục
+                            # Nghiêng người lệch trục
                             elif abs(l_sh[1] - r_sh[1]) > 0.26 * sh_w or (36.0 <= torso_angle < 48.0):
                                 bio_state["is_danger"] = False
+                                bio_state["is_warning"] = True
                                 bio_state["posture"] = "Nghiêng người lệch trục"
                                 bio_state["alert"] = f"Lệch trục vai ({abs(l_sh[1] - r_sh[1]):.0f}px) - Ngồi nghiêng"
                                 severity = "warning"
                                 clarity_score = base_conf + 0.4
 
-                            # 9. Ngả lưng thư giãn
+                            # Ngả lưng thư giãn
                             elif torso_angle > 98.0 or (nose[2] > 0.35 and (sh_y - nose[1]) > 0.8 * sh_w):
                                 bio_state["is_danger"] = False
                                 bio_state["posture"] = "Ngả lưng thư giãn"
@@ -1232,7 +1589,7 @@ class LiveCameraPipeline:
                                 severity = "safe"
                                 clarity_score = base_conf + 0.3
 
-                            # 10. Ngồi thẳng bình thường (Chuẩn mực)
+                            # Ngồi thẳng bình thường (Chuẩn mực)
                             else:
                                 bio_state["is_danger"] = False
                                 bio_state["posture"] = "Ngồi thẳng bình thường"
@@ -1245,31 +1602,49 @@ class LiveCameraPipeline:
                     "angle": 0.0,
                     "posture": "Rời vị trí / Vắng mặt",
                     "is_danger": False,
-                    "alert": "Không có người trong tầm quét camera"
+                    "is_warning": True,
+                    "alert": "Không có người trong tầm quét camera",
+                    "person_count": 0,
                 }
                 severity = "warning"
                 clarity_score = 0.8
 
             if bio_state.get("is_danger") and boxes_list:
-                b0 = boxes_list[0]
-                danger_tag = "TÉ NGÃ" if "Té ngã" in str(bio_state.get("posture", "")) else "XÔ XÁT"
-                boxes_list[0] = (b0[0], b0[1], b0[2], b0[3], danger_tag, b0[5])
+                post_str = str(bio_state.get("posture", ""))
+                if "Té ngã" in post_str or "Ngất" in post_str:
+                    danger_tag = "TÉ NGÃ"
+                elif "chân" in post_str.lower() or "đá" in post_str.lower():
+                    danger_tag = "ĐÒN ĐÁ"
+                else:
+                    danger_tag = "XÔ XÁT"
+                for idx_b in range(len(boxes_list)):
+                    b_cur = boxes_list[idx_b]
+                    boxes_list[idx_b] = (b_cur[0], b_cur[1], b_cur[2], b_cur[3], danger_tag, b_cur[5])
 
             with self.ai_lock:
                 self.latest_boxes = boxes_list
                 self.latest_kpts = kpts_list
+                self.latest_kpts_multi = kpts_multi_list
                 self.biomechanics = bio_state
 
             # Ghi nhận ứng viên khung hình vào chuỗi động học cửa sổ 6.0 giây (Kinematic Action Score S(t))
+            # Lấy mẫu dày 0.08s/lần và bắt tức thì mọi khung hình có cờ nguy hiểm để không bao giờ lỡ chuyển động ngắn
             now_cand_ts = time.time()
-            if now_cand_ts - getattr(self, "last_candidate_ts", 0.0) >= 0.12:
+            is_urgent_frame = bool(bio_state.get("is_danger", False))
+            if is_urgent_frame or (now_cand_ts - getattr(self, "last_candidate_ts", 0.0) >= 0.08):
                 self.last_candidate_ts = now_cand_ts
                 torso_dev_bonus = min(0.6, abs(90.0 - float(bio_state.get("angle", 90.0))) / 45.0) if bio_state.get("angle", 0.0) > 0 else 0.0
-                kinematic_score = float(clarity_score + min(1.8, wrist_speed / 220.0) + hand_elev_bonus + torso_dev_bonus)
+                limb_vel_bonus = min(2.5, max(wrist_speed, ankle_speed * 1.15) / 200.0)
+                clash_bonus = min(2.5, float(bio_state.get("interaction_score", 0.0)) * 0.25)
+                collapse_bonus = 3.0 if bio_state.get("is_sudden_collapse") else 0.0
+                danger_bonus = 4.0 if is_urgent_frame else (1.0 if severity == "warning" else 0.0)
+                kinematic_score = float(
+                    clarity_score + limb_vel_bonus + hand_elev_bonus + torso_dev_bonus + clash_bonus + collapse_bonus + danger_bonus
+                )
                 cand_item = (now_cand_ts, kinematic_score, raw.copy(), dict(bio_state))
                 with self.frame_lock:
                     self.window_candidates.append(cand_item)
-                    if len(self.window_candidates) > 60:
+                    if len(self.window_candidates) > 85:
                         self.window_candidates.pop(0)
                     if hasattr(self, "recent_candidates"):
                         self.recent_candidates.append(cand_item)
@@ -1291,6 +1666,7 @@ class LiveCameraPipeline:
             with self.ai_lock:
                 boxes = list(self.latest_boxes)
                 kpts = list(self.latest_kpts)
+                kpts_multi = list(getattr(self, "latest_kpts_multi", []))
                 bio = dict(self.biomechanics)
 
             # Cập nhật FPS & lấy mẫu CPU EMA định kỳ mỗi 0.5s (tránh gọi PDH kernel counter 30 lần/giây)
@@ -1323,10 +1699,12 @@ class LiveCameraPipeline:
             scale_x = target_w / max(1, raw_w)
             scale_y = target_h / max(1, raw_h)
 
-            # Vẽ Skeleton
-            if kpts:
-                kpts_scaled = [(pt[0] * scale_x, pt[1] * scale_y, pt[2]) for pt in kpts]
-                self.hud_renderer.draw_cyber_skeleton(cam_viewport, kpts_scaled, status_color)
+            # Vẽ Skeleton cho tối đa 2 chủ thể đồng thời
+            skeletons_to_draw = kpts_multi if kpts_multi else ([kpts] if kpts else [])
+            for person_kpts in skeletons_to_draw:
+                if person_kpts:
+                    kpts_scaled = [(pt[0] * scale_x, pt[1] * scale_y, pt[2]) for pt in person_kpts]
+                    self.hud_renderer.draw_cyber_skeleton(cam_viewport, kpts_scaled, status_color)
 
             # Vẽ Bounding Box
             for (x1, y1, x2, y2, label, conf) in boxes:
@@ -1827,8 +2205,8 @@ def get_telemetry():
         curr_ergo = round(max(30.0, min(99.0, 98.0 - angle_deviation * 1.15 - posture_penalty)), 1)
 
     quota_stats = tier_info.get("quota_stats") or MODEL_ORCHESTRATOR.quota_tracker.get_stats()
-    tier1_m = "gemini-3.1-flash-lite"
-    tier2_m = "gemini-3-flash-preview"
+    tier1_m = getattr(MODEL_ORCHESTRATOR, "tier1_model", "gemini-3.5-flash-lite")
+    tier2_m = getattr(MODEL_ORCHESTRATOR, "tier2_model", "gemini-3.1-flash-lite")
     t1_rpd = quota_stats.get("tier1_rpd_used", quota_stats.get("rpd_used", 0))
     t1_rpm = quota_stats.get("tier1_rpm_used", quota_stats.get("rpm_used", 0))
     t2_rpd = quota_stats.get("tier2_rpd_used", 0)
@@ -2263,6 +2641,8 @@ def start_video_processing(req: ProcessRequest, background_tasks: BackgroundTask
         "current_frame": 0,
         "total_frames": 0,
         "current_fps": 0.0,
+        "partial_segments": [],
+        "total_segments": 0,
         "pipeline_live": {
             "reader_frames": 0,
             "infer_frames": 0,
@@ -2280,10 +2660,19 @@ def start_video_processing(req: ProcessRequest, background_tasks: BackgroundTask
     def run_worker():
         try:
             def on_progress(cur, total, fps, stage="Đang phân tích khung hình & trích xuất tư thế...", pipe_live=None):
+                if isinstance(pipe_live, dict):
+                    if "partial_segments" in pipe_live:
+                        JOBS[job_id]["partial_segments"] = pipe_live["partial_segments"]
+                        JOBS[job_id]["total_segments"] = pipe_live.get("total_segments", JOBS[job_id].get("total_segments", 0))
+                    if pipe_live.get("_segment_only_update"):
+                        if JOBS[job_id].get("progress_percent", 0.0) >= 90.0 and stage:
+                            JOBS[job_id]["stage"] = stage
+                        return
+
                 # Frame analysis maps strictly to 0% - 90%
                 stg_low = stage.lower() if stage else ""
-                if "hội chẩn" in stg_low or "gemini" in stg_low or "phân tích ngữ cảnh" in stg_low:
-                    pct = 95.0
+                if "hội chẩn" in stg_low or "gemini" in stg_low or "phân tích ngữ cảnh" in stg_low or "phân tích hành vi" in stg_low:
+                    pct = max(float(JOBS[job_id].get("progress_percent", 0.0)), 95.0)
                 elif stage and "mã hóa" in stage.lower():
                     pct = 92.0
                 elif stage and "tổng hợp" in stage.lower():
@@ -2302,10 +2691,12 @@ def start_video_processing(req: ProcessRequest, background_tasks: BackgroundTask
 
             try:
                 import importlib
+                import core.model_orchestrator as _mo_mod
                 import core.cyber_hud as _ch_mod
                 import core.optical_motion_engine as _om_mod
                 import core.token_guard as _tg_mod
                 import core.video_annotator as _va_mod
+                importlib.reload(_mo_mod)
                 importlib.reload(_ch_mod)
                 importlib.reload(_om_mod)
                 importlib.reload(_tg_mod)
@@ -2317,6 +2708,9 @@ def start_video_processing(req: ProcessRequest, background_tasks: BackgroundTask
                     LIVE_CAMERA.hud.__class__ = _ch_mod.CyberHUDRenderer
                 if getattr(ANNOTATOR_ENGINE, "_token_guard", None) is not None:
                     ANNOTATOR_ENGINE._token_guard.__class__ = _tg_mod.TokenGuard
+                    orch_inst = getattr(ANNOTATOR_ENGINE._token_guard, "_orchestrator", None)
+                    if orch_inst is not None:
+                        orch_inst.__class__ = _mo_mod.HierarchicalModelOrchestrator
             except Exception:
                 pass
 
